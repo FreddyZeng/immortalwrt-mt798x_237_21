@@ -1,0 +1,131 @@
+#!/bin/sh
+set -eu
+
+ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
+PROJ_ROOT="$(CDPATH= cd -- "$ROOT/.." && pwd)"
+
+HNAT_HOOK="$ROOT/target/linux/mediatek/files-5.4/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c"
+BCM_FC="$ROOT/target/linux/generic/pending-5.4/682-add-bcm-fullconenat-support.patch"
+CAKE_MERGED="$ROOT/target/linux/mediatek/patches-5.4/9999997-merged-cake-fixes.patch"
+TURBOACC="$ROOT/package/mtk/applications/luci-app-turboacc-mtk/root/etc/init.d/turboacc"
+EQOS_INIT="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/eqos"
+EQOS_BIN="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/eqos"
+LOADBALANCE="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/loadbalance"
+DHCP_MARK="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/dhcp_mark.sh"
+V2RAY_GEO_MK="$ROOT/package/v2ray-geodata/Makefile"
+BOOT_DIAG_SH="$ROOT/files/usr/bin/boot-net-diag.sh"
+BOOT_DIAG_INIT="$ROOT/files/etc/init.d/boot-net-diag"
+BOOT_DIAG_UCI="$ROOT/files/etc/uci-defaults/99-enable-boot-net-diag"
+SSR_WATCHDOG="$ROOT/files/root/ssr_watchdog.sh"
+
+MOSDNS_INIT="$PROJ_ROOT/packages/mosdns/luci-app-mosdns/root/etc/init.d/mosdns"
+MOSDNS_HOTPLUG="$PROJ_ROOT/packages/mosdns/luci-app-mosdns/root/etc/hotplug.d/iface/99-mosdns"
+MOSDNS_SH="$PROJ_ROOT/packages/mosdns/luci-app-mosdns/root/usr/share/mosdns/mosdns.sh"
+
+SSR_INIT="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/etc/init.d/shadowsocksr"
+SSR_RULES="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/usr/bin/ssr-rules"
+SSR_HOTPLUG="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/etc/hotplug.d/iface/99-shadowsocksr"
+SSR_GEN_LUA="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gen_config.lua"
+SSR_GFW="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gfw2ipset.sh"
+
+fail() {
+	echo "FAIL: $*" >&2
+	exit 1
+}
+
+contains() {
+	grep -Fq -- "$1" "$2" || fail "$3"
+}
+
+absent() {
+	if grep -Fq -- "$1" "$2"; then
+		fail "$3"
+	fi
+}
+
+# 1. Shell syntax checks (POSIX ash compatible)
+for f in "$TURBOACC" "$EQOS_INIT" "$EQOS_BIN" "$DHCP_MARK" \
+         "$BOOT_DIAG_SH" "$BOOT_DIAG_INIT" "$BOOT_DIAG_UCI" "$SSR_WATCHDOG"; do
+	sh -n "$f" || fail "syntax error in $f"
+done
+bash -n "$LOADBALANCE" || fail "bash syntax error in $LOADBALANCE"
+
+# 2. Executable permissions on new scripts
+[ -x "$BOOT_DIAG_SH" ] || fail "$BOOT_DIAG_SH must be executable"
+[ -x "$BOOT_DIAG_INIT" ] || fail "$BOOT_DIAG_INIT must be executable"
+[ -x "$BOOT_DIAG_UCI" ] || fail "$BOOT_DIAG_UCI must be executable"
+
+# 3. HNAT tproxy protection hardening
+contains 'IS_SPACE_AVAILABLE_HEAD(skb)' "$HNAT_HOOK" "HNAT tproxy hook must check headroom before reading/writing skb_hnat fields"
+contains 'skb_hnat_alg(skb) = 1;' "$HNAT_HOOK" "HNAT tproxy hook must set skb_hnat_alg=1"
+contains 'skb_hnat_ppe(skb) >= CFG_PPE_NUM' "$HNAT_HOOK" "HNAT tproxy hook must bounds-check ppe/entry"
+contains 'entry->bfib1.udp != (iph->protocol == IPPROTO_UDP)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must verify L4 protocol"
+contains 'if (IS_IPV4_HNAPT(entry))' "$HNAT_HOOK" "HNAT tproxy Tier-2 must only compare sport/dport on 5-tuple HNAPT entries"
+contains 'spin_lock_bh(&hnat_priv->entry_lock);' "$HNAT_HOOK" "HNAT tproxy hook must lock entry_lock with _bh"
+
+# 4. Broadcom Fullcone NAT fixes
+contains 'u_int32_t newport, tmpport;' "$BCM_FC" "Broadcom Fullcone port loop must use u_int32_t to prevent u16 wrap infinite loop"
+contains 'tuple.src.u3.ip != newsrc' "$BCM_FC" "Broadcom Fullcone must skip router-local outbound UDP"
+
+# 5. CAKE skb->dev NULL guard
+contains '} else if (skb->dev) {' "$CAKE_MERGED" "CAKE patch must guard skb->dev before dev_net(skb->dev)"
+
+# 6. TurboACC boot firewall storm fix
+absent '/etc/init.d/firewall restart' "$TURBOACC" "turboacc must not unconditionally restart firewall at boot"
+contains '[TURBOACC-BOOT]' "$TURBOACC" "turboacc must emit boot diagnostic log"
+
+# 7. EQOS lock & xtables -w wait (BusyBox 1.33.2 compatible flock -xn, no flock -w!)
+contains 'command iptables -w 10' "$EQOS_INIT" "eqos init must wait on xtables lock"
+contains 'command iptables -w 10' "$EQOS_BIN" "eqos bin must wait on xtables lock"
+contains 'command iptables -w 10' "$LOADBALANCE" "loadbalance must wait on xtables lock"
+contains 'command iptables -w 10' "$DHCP_MARK" "dhcp_mark must wait on xtables lock"
+contains 'EQOS_LOCK="/var/lock/eqos_init.lock"' "$EQOS_INIT" "eqos init must serialize with flock"
+contains 'flock -xn 8' "$EQOS_INIT" "eqos init must use BusyBox-compatible flock -xn loop"
+absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock -w"
+
+# 8. v2ray-geodata Makefile shell escaping fix
+contains '$$(sha256sum geoip.dat' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must escape \$\$ in shell subshell"
+
+# 9. Cross-repo checks (packages + luci) when sibling repos exist
+if [ -f "$MOSDNS_INIT" ]; then
+	for f in "$MOSDNS_INIT" "$MOSDNS_HOTPLUG" "$MOSDNS_SH"; do
+		sh -n "$f" || fail "syntax error in $f"
+	done
+	contains 'MOSDNS_LOCK=/var/lock/mosdns_init.lock' "$MOSDNS_INIT" "mosdns init must serialize with flock"
+	contains 'flock -xn 9' "$MOSDNS_INIT" "mosdns init must use BusyBox-compatible flock -xn loop"
+	absent 'flock -w' "$MOSDNS_INIT" "mosdns init must NOT use unsupported BusyBox flock -w"
+	absent '&>' "$MOSDNS_INIT" "mosdns init must not contain bashism &>"
+	contains 'procd_set_param respawn 3600 5 10' "$MOSDNS_INIT" "mosdns respawn should tolerate transient boot retries"
+	contains 'stage_dir="/var/mosdns/.stage.$$"' "$MOSDNS_SH" "mosdns v2dat_dump must use atomic staging directory"
+	absent 'rm -f /var/mosdns/geo*.txt' "$MOSDNS_SH" "mosdns v2dat_dump must not rm live geo*.txt before unpacking"
+	contains 'skip non-wan ifup' "$MOSDNS_HOTPLUG" "99-mosdns must filter non-WAN interfaces"
+fi
+
+if [ -f "$SSR_INIT" ]; then
+	for f in "$SSR_INIT" "$SSR_RULES" "$SSR_HOTPLUG" "$SSR_GFW"; do
+		sh -n "$f" || fail "syntax error in $f"
+	done
+	[ -x "$SSR_HOTPLUG" ] || fail "$SSR_HOTPLUG must be executable"
+	contains 'mosdns.config.enabled' "$SSR_INIT" "shadowsocksr wait_for_mosdns must query mosdns.config.enabled"
+	absent 'mosdns.mosdns.enabled' "$SSR_INIT" "shadowsocksr must not query nonexistent mosdns.mosdns.enabled"
+	contains 'flock -xn 1000' "$SSR_INIT" "shadowsocksr must serialize with BusyBox-compatible flock -xn loop"
+	absent 'flock -w' "$SSR_INIT" "shadowsocksr must NOT use unsupported BusyBox flock -w"
+	absent 'flock -w' "$SSR_RULES" "ssr-rules must NOT use unsupported BusyBox flock -w"
+	absent 'iptables-restore -w 10' "$SSR_RULES" "ssr-rules must NOT pass space-separated arg to iptables-restore -w on musl"
+	absent 'iptables-restore -w 10' "$SSR_INIT" "shadowsocksr must NOT pass space-separated arg to iptables-restore -w on musl"
+	contains 'iptables-restore -w -c' "$SSR_RULES" "ssr-rules include must use musl-safe iptables-restore -w -c"
+	contains 'iptables-restore -w -n' "$SSR_RULES" "ssr-rules include must use musl-safe iptables-restore -w -n"
+	contains '1000>&-' "$SSR_INIT" "shadowsocksr must close lock FD 1000 before spawning daemons"
+	contains 'wait_for_wan_and_time' "$SSR_INIT" "shadowsocksr must wait for WAN/time at boot"
+	contains 'boot quick NTP sync' "$SSR_INIT" "shadowsocksr must sync RTC-less clock unconditionally on cold boot"
+	contains 'flush_hnat_foe' "$SSR_INIT" "shadowsocksr must flush HNAT FOE after installing rules"
+	contains 'command iptables -w 10' "$SSR_RULES" "ssr-rules must wait on xtables lock"
+	contains '--mark 0x4000/0x4000 -j RETURN' "$SSR_RULES" "ssr-rules must bypass Xray outbound mark 0x4000"
+	absent '--dport 443 -j REJECT' "$SSR_RULES" "ssr-rules must not use invalid REJECT target in mangle table"
+	absent 'IPT="iptables -w' "$SSR_RULES" "ssr-rules must not double-pass -w via both IPT and iptables() wrapper"
+	contains 'mark = 16384' "$SSR_GEN_LUA" "gen_config.lua must set Xray outbound sockopt.mark = 16384"
+	contains 'error = "/var/log/xray_error.log"' "$SSR_GEN_LUA" "gen_config.lua must log Xray errors to /var/log/xray_error.log"
+	absent 'server=\/&\/127.0.0.1\n' "$SSR_GFW" "gfw2ipset.sh must not emit self-looping server=/domain/127.0.0.1"
+fi
+
+echo "PASS: Boot stability, SSR+, MosDNS, HNAT, Fullcone, SQM/CAKE regression checks"

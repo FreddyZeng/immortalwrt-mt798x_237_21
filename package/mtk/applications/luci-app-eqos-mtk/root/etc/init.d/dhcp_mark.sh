@@ -3,6 +3,14 @@
 ACTION=$2
 LEASE_FILE="/tmp/dhcp.leases"           # DHCP leases 文件
 
+iptables() {
+    command iptables -w 10 "$@"
+}
+
+ip6tables() {
+    command ip6tables -w 10 "$@"
+}
+
 # Marks 2-30: smarthqos per-user WRR slots (matches Q2-Q30 / Q34-Q62).
 # Mark 1  is reserved for 109.x game upload  (Q1 SP).
 # Mark 31 is reserved for explicitly rate-limited devices only (Q31 WRR).

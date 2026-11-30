@@ -140,7 +140,7 @@
  unsigned int
  nf_nat_masquerade_ipv4(struct sk_buff *skb, unsigned int hooknum,
  		       const struct nf_nat_range2 *range,
-@@ -60,6 +186,72 @@ nf_nat_masquerade_ipv4(struct sk_buff *s
+@@ -60,6 +186,74 @@ nf_nat_masquerade_ipv4(struct sk_buff *s
  	if (nat)
  		nat->masq_index = out->ifindex;
  
@@ -150,7 +150,8 @@
 +#define CHECK_PORT_PARITY(a, b) ((a%2)==(b%2))
 +       if (range->min_addr.ip != 0 /* nat_mode == full cone */
 +           && (nfct_help(ct) == NULL || nfct_help(ct)->helper == NULL)
-+           && nf_ct_protonum(ct) == IPPROTO_UDP) {
++           && nf_ct_protonum(ct) == IPPROTO_UDP
++           && ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3.ip != newsrc) {
 +               unsigned int ret;
 +               u_int16_t minport;
 +               u_int16_t maxport;
@@ -167,7 +168,8 @@
 +                       pr_debug("bcm_nat: existing mapped port = %hu\n",
 +                                ntohs(minport));
 +               } else { /* no previous expect */
-+                       u_int16_t newport, tmpport, orgport;
++                       u_int32_t newport, tmpport;
++                       u_int16_t orgport;
 +
 +                       minport = range->min_proto.all == 0?
 +                               ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.
@@ -179,7 +181,7 @@
 +                            newport <= tmpport; newport++) {
 +                               if (CHECK_PORT_PARITY(orgport, newport) && !find_exp(newsrc, htons(newport), ct)) {
 +                                        pr_debug("bcm_nat: new mapped port = "
-+                                                "%hu\n", newport);
++                                                "%u\n", newport);
 +                                       minport = maxport = htons(newport);
 +                                       break;
 +                               }
@@ -213,7 +215,7 @@
  	/* Transfer from original range. */
  	memset(&newrange.min_addr, 0, sizeof(newrange.min_addr));
  	memset(&newrange.max_addr, 0, sizeof(newrange.max_addr));
-@@ -347,6 +539,7 @@ EXPORT_SYMBOL_GPL(nf_nat_masquerade_inet
+@@ -347,6 +541,7 @@ EXPORT_SYMBOL_GPL(nf_nat_masquerade_inet
  
  void nf_nat_masquerade_inet_unregister_notifiers(void)
  {

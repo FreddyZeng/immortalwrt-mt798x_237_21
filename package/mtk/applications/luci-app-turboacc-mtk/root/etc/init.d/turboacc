@@ -64,14 +64,28 @@ start() {
 		;;
 	esac
 
-	local fullcone
+	local fullcone cur_fullcone fw_changed=0
 	config_get "fullcone" "config" "fullcone" "0"
-	uci -q set "firewall.@defaults[0].fullcone"="$fullcone"
+	cur_fullcone="$(uci -q get "firewall.@defaults[0].fullcone")"
+	if [ "$cur_fullcone" != "$fullcone" ]; then
+		uci -q set "firewall.@defaults[0].fullcone"="$fullcone"
+		uci -q commit "firewall"
+		fw_changed=1
+	fi
 
 	local tcpcca
 	config_get "tcpcca" "config" "tcpcca" "cubic"
 	sysctl -w net.ipv4.tcp_congestion_control="$tcpcca" >"/dev/null"
 
-	uci -q commit "firewall"
-	/etc/init.d/firewall restart >"/dev/null" 2>&1
+	local up
+	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "0")
+	mkdir -p /var/log 2>/dev/null
+	if [ "$fw_changed" -eq 1 ]; then
+		echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][turboacc] fastpath=${fastpath:-none} fullcone=${cur_fullcone:-unset}->${fullcone} tcpcca=${tcpcca} -> reloading firewall" >> /var/log/boot_net_diag.log 2>/dev/null
+		logger -t turboacc "[TURBOACC-BOOT] fastpath=${fastpath:-none} fullcone=${cur_fullcone:-unset}->${fullcone} tcpcca=${tcpcca}, reload firewall" 2>/dev/null || true
+		/etc/init.d/firewall reload >"/dev/null" 2>&1
+	else
+		echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][turboacc] fastpath=${fastpath:-none} fullcone=${fullcone}(unchanged) tcpcca=${tcpcca} -> skip redundant firewall restart" >> /var/log/boot_net_diag.log 2>/dev/null
+		logger -t turboacc "[TURBOACC-BOOT] fastpath=${fastpath:-none} fullcone=${fullcone}(unchanged) tcpcca=${tcpcca}, skip redundant firewall restart" 2>/dev/null || true
+	fi
 }

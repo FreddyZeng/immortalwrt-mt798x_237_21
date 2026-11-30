@@ -1,5 +1,14 @@
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
+@@ -1696,7 +1696,7 @@
+ 		if (tuple_ips_check(tuple_origin, check) || tuple_ips_check(tuple_reply, check)) {
+ 			ret = true;
+ 		}
+-	} else {
++	} else if (skb->dev) {
+ 		if (nf_ct_get_tuplepr(skb, skb_network_offset(skb),
+ 				NFPROTO_IPV4, dev_net(skb->dev),
+ 				&skb_tuple)) {
 @@ -2531,7 +2531,7 @@
  
  		if (i > 5) {

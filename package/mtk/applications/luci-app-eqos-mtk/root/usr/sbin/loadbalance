@@ -3,6 +3,10 @@ array=(${interface//,/ })
         PPP_NUM=0
         TPROXY_MARK_GUARD="-m mark ! --mark 0x8000/0x8000"
 
+        iptables() {
+        command iptables -w 10 "$@"
+        }
+
         log_debug() {
         logger -p daemon.debug -t eqos-loadbalance "$*" 2>/dev/null || true
         }

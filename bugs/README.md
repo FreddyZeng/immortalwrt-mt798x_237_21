@@ -19,3 +19,4 @@
 | [B-015](B-015.md) | loadbalance grep $var 前缀匹配：pppoe-wan 误匹配 pppoe-wan2，路由表 200 使用错误网关 | F-QOS01 | C-FQOS01-12 | ✅ 已修复 |
 | [B-016](B-016.md) | init.d/eqos cleanup_loadbalance_rules 内同类 grep 前缀匹配 Bug | F-QOS01 | C-FQOS01-13 | ✅ 已修复 |
 | [B-017](B-017.md) | tproxy_protection_v4 写 ct->mark=0x8000 经 CONNMARK --restore-mark 传播，反复清零 HNAT FOE，偶发 TCP 连接延迟抖动 | F-QOS01 | C-FQOS01-14 | ✅ 已修复 |
+| [B-018](B-018.md) | 重启后偶发 SSR Plus+ 代理失效与 MosDNS 异常（启动竞态、xtables 锁冲突、HNAT/Fullcone/CAKE/EQOS 隐患与开机诊断日志） | F-BOOT-STABILITY | C-B018-01 | ✅ 已修复 |

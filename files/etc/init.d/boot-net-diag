@@ -1,0 +1,16 @@
+#!/bin/sh /etc/rc.common
+# Non-blocking boot diagnostic & post-boot self-heal monitor
+# Logs timeline to /var/log/boot_net_diag.log and persists summary to /etc/boot_net_diag.last.log
+
+START=99
+STOP=99
+
+boot() {
+	mkdir -p /var/log 2>/dev/null
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+$(awk '{print $1}' /proc/uptime 2>/dev/null || echo 0)s][boot-net-diag] launching background boot-watch" >> /var/log/boot_net_diag.log 2>/dev/null
+	/usr/bin/boot-net-diag.sh boot-watch >/dev/null 2>&1 &
+}
+
+start() {
+	/usr/bin/boot-net-diag.sh snapshot manual-start >/dev/null 2>&1 &
+}

@@ -80,6 +80,14 @@ dev=br-lan
 rl_max_file="/tmp/rl_max_rates"  # 格式: "<max_dl_kbps> <max_up_kbps>"
 rl_forward_file="/tmp/rl_forward_ips"
 
+iptables() {
+    command iptables -w 10 "$@"
+}
+
+ip6tables() {
+    command ip6tables -w 10 "$@"
+}
+
 # Returns hash slot 2-30 (29 per-user slots)
 generate_index() {
     local input="$1"
@@ -367,10 +375,13 @@ iptables_start_inital() {
         -j DSCP --set-dscp 32
 
     echo "11 5" > /sys/kernel/debug/hnat/hnat_setting
-    uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
-    uci -q commit "turboacc"
-    sed -i '/\/etc\/init.d\/eqos start/d' /etc/firewall.user
-    echo "/etc/init.d/eqos start" >> /etc/firewall.user
+    if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate)" != "5" ]; then
+        uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
+        uci -q commit "turboacc"
+    fi
+    if ! grep -qxF "/etc/init.d/eqos start" /etc/firewall.user 2>/dev/null; then
+        echo "/etc/init.d/eqos start" >> /etc/firewall.user
+    fi
     echo "10 1" > /sys/kernel/debug/hnat/hnat_setting
 }
 

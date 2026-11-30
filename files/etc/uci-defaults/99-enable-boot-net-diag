@@ -1,0 +1,5 @@
+#!/bin/sh
+# Enable boot network/proxy diagnostic logger on first boot
+chmod +x /usr/bin/boot-net-diag.sh /etc/init.d/boot-net-diag 2>/dev/null || true
+/etc/init.d/boot-net-diag enable 2>/dev/null || true
+exit 0

@@ -1925,9 +1925,9 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 			__be32 _dip = htonl(foe->ipv4_hnapt.dip);
 			if (qid == 0) {
 				entry.ipv4_hnapt.iblk2.dscp = 0xB8; /* EF = 46<<2 */
-				pr_debug("[HNAT-WAN-UP] VIP-Q0 src=%pI4 dst=%pI4 proto=%u "
+				pr_debug("[HNAT-WAN-UP] VIP-Q0 src=%pI4 dst=%pI4 udp=%u "
 					 "mark=0x%x→EF(0xB8) foe=%u\n",
-					 &_sip, &_dip, iph->protocol,
+					 &_sip, &_dip, entry.ipv4_hnapt.bfib1.udp,
 					 skb->mark, skb_hnat_entry(skb));
 			} else if (qid == 1) {
 				entry.ipv4_hnapt.iblk2.dscp = 0xB8; /* EF = 46<<2 */
@@ -2883,10 +2883,13 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 	struct foe_entry *entry;
 	struct iphdr *iph;
 
-	/* Only act on packets that HNAT has already tagged */
-	if (!is_magic_tag_valid(skb) || !skb_hnat_is_hashed(skb)) {
-		pr_debug("[HNAT-TPX-1] skip: magic_valid=%d hashed=%d\n",
-			 is_magic_tag_valid(skb), skb_hnat_is_hashed(skb));
+	/* Only act on packets with valid HNAT headroom and magic tag */
+	if (!IS_SPACE_AVAILABLE_HEAD(skb) ||
+	    !is_magic_tag_valid(skb) || !skb_hnat_is_hashed(skb)) {
+		pr_debug("[HNAT-TPX-1] skip: headroom=%d magic_valid=%d hashed=%d\n",
+			 IS_SPACE_AVAILABLE_HEAD(skb),
+			 IS_SPACE_AVAILABLE_HEAD(skb) ? is_magic_tag_valid(skb) : 0,
+			 IS_SPACE_AVAILABLE_HEAD(skb) ? skb_hnat_is_hashed(skb) : 0);
 		return NF_ACCEPT;
 	}
 
@@ -2925,8 +2928,19 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 		return NF_ACCEPT;
 	}
 
+	/* Prevent HNAT POSTROUTING from ever binding any TPROXY-marked packet */
+	skb_hnat_alg(skb) = 1;
+
+	/* Bounds guard: validate PPE index and FOE slot index before dereferencing */
+	if (unlikely(skb_hnat_ppe(skb) >= CFG_PPE_NUM ||
+		     skb_hnat_entry(skb) >= hnat_priv->foe_etry_num)) {
+		pr_debug("[HNAT-TPX-3b] skip: out-of-bounds ppe=%u entry=%u\n",
+			 skb_hnat_ppe(skb), skb_hnat_entry(skb));
+		return NF_ACCEPT;
+	}
+
 	/* Zero the FOE entry ONLY when this entry belongs to the current TPROXY
-	 * 5-tuple.  Three-tier guard (B-017 complete fix):
+	 * 5-tuple.  Three-tier guard (B-017 complete fix + locking & proto check):
 	 *
 	 * Tier 1 — State guard (UNBIND/INVALID → skip):
 	 *   TPROXY flows go LOCAL_IN, HNAT never BINDs them via POSTROUTING.
@@ -2935,22 +2949,21 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 	 *   packet counter, preventing it from ever reaching BIND.
 	 *
 	 * Tier 2 — Ownership guard (BIND but different 5-tuple → skip):
-	 *   FOE slots are shared by hash.  A TPROXY SYN and a direct-connect
-	 *   (non-proxy) flow can hash to the SAME slot.  If that direct-connect
-	 *   flow is already in BIND state, zeroing it disrupts hardware
-	 *   acceleration for an innocent connection (B-017 edge-case).
-	 *   We compare entry SIP+DIP with the packet's saddr+daddr:
-	 *     match   → this BIND belongs to the TPROXY 5-tuple (flow changed
-	 *               from direct to proxy) → must evict to stop ASIC bypass
-	 *     no match → hash collision, belongs to a different flow → skip
+	 *   FOE slots are shared by hash.  Compare L4 proto (bfib1.udp),
+	 *   SIP/DIP, and sport/dport under entry_lock to avoid tearing or
+	 *   false eviction of an innocent direct-connect flow.
 	 *
 	 * Tier 3 — Cache flush guard (only on actual BIND eviction):
-	 *   hnat_cache_ebl(1) is expensive; call it only when we truly zero a
-	 *   BIND entry (i.e. tiers 1+2 both pass).
+	 *   hnat_cache_ebl(1) is expensive; call it after releasing entry_lock
+	 *   and only when we truly zeroed a matching BIND entry.
 	 */
 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
 	{
-		u8 foe_state = entry_hnat_state(entry);
+		bool evicted = false;
+		u8 foe_state;
+
+		spin_lock_bh(&hnat_priv->entry_lock);
+		foe_state = entry_hnat_state(entry);
 		pr_debug("[HNAT-TPX-4-B017] TPROXY hit: src=%pI4 dst=%pI4 proto=%u foe_idx=%u state=%u mark=0x%x\n",
 			 &iph->saddr, &iph->daddr, iph->protocol,
 			 skb_hnat_entry(skb), foe_state, skb->mark);
@@ -2958,29 +2971,19 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 		/* Tier 1: UNBIND/INVALID — no ASIC state, nothing to evict */
 		if (foe_state != BIND) {
 			pr_debug("[HNAT-TPX-5-B017] UNBIND/INVALID: skip (no ASIC state)\n");
-			goto done;
+			goto unlock_done;
 		}
 
-		/* Tier 2: BIND ownership — full IPv4 5-tuple comparison.
-		 *
-		 * BYTE ORDER NOTE: FOE entry sip/dip/sport/dport are stored in
-		 * HOST byte order (the HNAT binding code calls ntohl/ntohs when
-		 * copying from packet headers into the FOE table — see lines
-		 * 1924-1925 where existing code does htonl(foe->ipv4_hnapt.sip)
-		 * to convert back to network byte order for use).
-		 * iph->saddr/daddr are in NETWORK byte order (__be32).
-		 * → Must use ntohl() on iph fields before comparing with entry.
-		 *
-		 * pptr->src/dst from skb_header_pointer are in NETWORK byte
-		 * order (__be16) → must use ntohs() before comparing with
-		 * entry->ipv4_hnapt.sport/dport (host byte order u16).
-		 *
-		 * Only IS_IPV4_GRP entries have sip/dip/sport/dport fields at
-		 * these offsets.  Non-IPv4 BIND entries (IPv6 tunnel, etc.)
-		 * cannot carry TPROXY mark=0x8000, so skip them safely. */
+		/* Tier 2: BIND ownership — full IPv4 5-tuple comparison
+		 * (L4 protocol + SIP + DIP + sport + dport). */
 		if (!IS_IPV4_GRP(entry)) {
 			pr_debug("[HNAT-TPX-5-B017] BIND non-IPv4 entry: skip\n");
-			goto done;
+			goto unlock_done;
+		}
+		if (entry->bfib1.udp != (iph->protocol == IPPROTO_UDP)) {
+			pr_debug("[HNAT-TPX-5-B017] BIND proto collision: entry_udp=%u pkt_proto=%u skip\n",
+				 entry->bfib1.udp, iph->protocol);
+			goto unlock_done;
 		}
 		{
 			struct tcpudphdr _ports;
@@ -2994,47 +2997,46 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 					 &entry->ipv4_hnapt.sip,
 					 &entry->ipv4_hnapt.dip,
 					 &iph->saddr, &iph->daddr);
-				goto done;
+				goto unlock_done;
 			}
 
-			/* IPs match — also compare ports for full 5-tuple */
-			pptr = skb_header_pointer(skb, iph->ihl * 4,
-						  sizeof(_ports), &_ports);
-			if (unlikely(!pptr)) {
-				/* This path is logically unreachable: packets with
-				 * mark & 0x8000 were TPROXY-intercepted by iptables,
-				 * which requires readable L4 ports.  Non-first fragments
-				 * (no L4 header) are rejected above.  If we somehow
-				 * arrive here the skb is malformed — do NOT evict an
-				 * innocent BIND entry without port verification. */
-				WARN_ONCE(1, "hnat: tproxy_protection: BIND IP match but L4 unavailable (malformed skb?), skip eviction\n");
-				pr_debug("[HNAT-TPX-5-B017] BIND IP match, L4 unavail (unreachable): skip\n");
-				goto done;
-			} else {
-				u16 pkt_sport = ntohs(pptr->src);
-				u16 pkt_dport = ntohs(pptr->dst);
+			/* IPs match — also compare L4 ports for 5-tuple HNAPT entries
+			 * (3-tuple IPV4_HNAT entries have no sport/dport fields). */
+			if (IS_IPV4_HNAPT(entry)) {
+				pptr = skb_header_pointer(skb, iph->ihl * 4,
+							  sizeof(_ports), &_ports);
+				if (unlikely(!pptr)) {
+					WARN_ONCE(1, "hnat: tproxy_protection: BIND IP match but L4 unavailable (malformed skb?), skip eviction\n");
+					pr_debug("[HNAT-TPX-5-B017] BIND IP match, L4 unavail (unreachable): skip\n");
+					goto unlock_done;
+				} else {
+					u16 pkt_sport = ntohs(pptr->src);
+					u16 pkt_dport = ntohs(pptr->dst);
 
-				if (entry->ipv4_hnapt.sport != pkt_sport ||
-				    entry->ipv4_hnapt.dport != pkt_dport) {
-					pr_debug("[HNAT-TPX-5-B017] BIND port collision: entry=%u->%u pkt=%u->%u skip\n",
-						 entry->ipv4_hnapt.sport,
-						 entry->ipv4_hnapt.dport,
-						 pkt_sport, pkt_dport);
-					goto done;
+					if (entry->ipv4_hnapt.sport != pkt_sport ||
+					    entry->ipv4_hnapt.dport != pkt_dport) {
+						pr_debug("[HNAT-TPX-5-B017] BIND port collision: entry=%u->%u pkt=%u->%u skip\n",
+							 entry->ipv4_hnapt.sport,
+							 entry->ipv4_hnapt.dport,
+							 pkt_sport, pkt_dport);
+						goto unlock_done;
+					}
 				}
 			}
 		}
 
-		/* Tier 3: Full 5-tuple matched — this BIND entry belongs to
-		 * THIS exact TPROXY flow (flow changed direct→proxy while ASIC
-		 * had it hardware-accelerated).  Evict it so subsequent packets
-		 * are delivered through the proxy instead of bypassing it. */
+		/* Tier 3: Full 5-tuple matched — evict BIND entry */
 		memset(entry, 0, sizeof(struct foe_entry));
-		hnat_cache_ebl(1);
-		pr_debug("[HNAT-TPX-5-B017] BIND 5-tuple matched: evicted sip=%pI4 dip=%pI4 + cache flushed\n",
-			 &iph->saddr, &iph->daddr);
+		evicted = true;
+
+unlock_done:
+		spin_unlock_bh(&hnat_priv->entry_lock);
+		if (evicted) {
+			hnat_cache_ebl(1);
+			pr_debug("[HNAT-TPX-5-B017] BIND 5-tuple matched: evicted sip=%pI4 dip=%pI4 + cache flushed\n",
+				 &iph->saddr, &iph->daddr);
+		}
 	}
-done:
 
 	/* B-017: Remove ct->mark |= 0x8000 write.
 	 *
