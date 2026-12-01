@@ -16,7 +16,7 @@
 # └──────┴──────────────────────────────────────────────┘
 #
 # VIP 设备的判定方式（两种，任一满足即为 VIP）：
-#   ① 静态 IP 范围（FORWARD 链 u32 规则，限速设备有最终覆盖规则）：
+#   ① 静态 IP 范围（eqos 链 u32 规则，限速设备有最终覆盖规则）：
 #        192.168.11x.10-39（第三段 110-119，第四段 10-39）
 #        第四段 10-39 = VIP，即 .10-.39 → Q0/Q32
 #        第四段  1-9  = WRR 普通流量（不在 VIP 范围）
@@ -48,11 +48,11 @@
 # │ 纯硬件实现：Q31/Q63 的 max_rate shaper 设置为       │
 # │   所有限速设备中 up/dl 的最大值（kbps）。           │
 # │ 状态文件：/tmp/rl_max_rates "<max_dl> <max_up>"     │
-# │          /tmp/rl_forward_ips 记录 FORWARD 覆盖 IP   │
+# │          eqos 链末尾应用显式设备覆盖   │
 # │ 无 tc HTB，无 IFB，零 CPU 开销。                    │
 # └─────────────────────────────────────────────────────┘
 #
-# 109.x 子网游戏加速（FORWARD 链静态规则）：
+# 109.x 子网游戏加速（eqos 链静态规则）：
 #   UDP ≤300B 的小包（游戏心跳/实时帧）→ Q1/Q33 SP EF
 #   显式限速设备会被后续精确 IP 规则最终覆盖回 Q31/Q63
 #   其余 109.x 流量（TCP、大 UDP）→ WRR 普通槽 Q2-30/Q34-62
@@ -212,68 +212,32 @@ done
 
 SMART_ENABLED=$(uci -q get eqos.config.smarthqos 2>/dev/null)
 if [ "${SMART_ENABLED:-0}" = "1" ]; then
-    info "smarthqos=ON：dhcp_mark.sh 为 DHCP 普通设备直接安装 DSCP/MAC mark 规则，HNAT 条目应分布在 Q2-30/Q34-62"
+    info "smarthqos=ON：eqos-dhcp.sh 为 DHCP 普通设备直接安装 DSCP/MAC mark 规则，HNAT 条目应分布在 Q2-30/Q34-62"
 else
     info "smarthqos=OFF：无 per-device HNAT 条目，但队列调度器已正确初始化"
 fi
 
 # ─────────────────────────────────────────────────────
 sep
-echo "【3】iptables FORWARD 链静态规则验证"
-echo "  游戏/VIP 规则必须在 FORWARD 链（不在 eqos 链，dhcp_mark flush 不影响）"
+echo "【3】iptables eqos 链静态规则验证"
+echo "  FORWARD 跳转至 eqos 链，规则以当前内核结果为准"
 sep
 
 check_forward_rule() {
-    local desc="$1"; shift
-
-    # Level 1: iptables -C (fast exact match)
-    if iptables -t mangle -C FORWARD "$@" 2>/dev/null; then
-        ok "FORWARD: $desc"
-        return
-    fi
-
-    # Level 2: iptables -L FORWARD -n grep (most stable format).
-    # iptables -L always renders DSCP as "DSCP set 0xNN" and src/dst
-    # as CIDR strings. We pipe through two grep passes so we never
-    # need complex extended-regex OR patterns which may trip busybox.
-    local src="" dst="" dscp_hex="" proto_pat="" len_pat=""
-    local prev=""
-    for arg in "$@"; do
-        case "$prev" in
-            -s)        src="$arg" ;;
-            -d)        dst="$arg" ;;
-            -p)        proto_pat="$arg" ;;
-            --set-dscp)
-                dscp_hex=$(printf "0x%02x" "$((arg + 0))" 2>/dev/null || echo "0x00")
-                ;;
-            --length)
-                len_pat=$(echo "$arg" | sed 's/^:/0:/')
-                ;;
-        esac
-        prev="$arg"
-    done
-
-    # Build a pipeline of greps on the -L output.
-    # Each pass narrows down; final check uses DSCP hex which is always stable.
-    local ipt_out
-    ipt_out=$(iptables -t mangle -L FORWARD -n 2>/dev/null)
-
-    # Filter by source if specified
-    [ -n "$src" ] && ipt_out=$(echo "$ipt_out" | grep -F "$src")
-    # Filter by destination if specified
-    [ -n "$dst" ] && ipt_out=$(echo "$ipt_out" | grep -F "$dst")
-    # Filter by protocol if specified
-    [ -n "$proto_pat" ] && ipt_out=$(echo "$ipt_out" | grep -w "$proto_pat")
-    # Filter by length if specified (e.g. 0:300)
-    [ -n "$len_pat" ] && ipt_out=$(echo "$ipt_out" | grep -F "length $len_pat")
-    # Final check: DSCP hex must appear (e.g. "DSCP set 0x00")
-    if [ -n "$dscp_hex" ] && echo "$ipt_out" | grep -qF "DSCP set $dscp_hex"; then
-        ok "FORWARD: $desc"
+    local desc="$1"
+    shift
+    if iptables -t mangle -C eqos "$@" 2>/dev/null; then
+        ok "eqos: $desc"
     else
-        fail "FORWARD 缺失: $desc"
+        fail "eqos 规则缺失: $desc"
     fi
 }
 
+if iptables -t mangle -C FORWARD -j eqos 2>/dev/null; then
+    ok "FORWARD 跳转到 eqos"
+else
+    fail "FORWARD 缺少 eqos 跳转"
+fi
 
 check_forward_rule "109.x 游戏上传 UDP≤300B → DSCP=1" \
     -p udp -m length --length :300 -s 192.168.109.0/24 -j DSCP --set-dscp 1
@@ -281,20 +245,22 @@ check_forward_rule "109.x 游戏下载 UDP≤300B → DSCP=33" \
     -p udp -m length --length :300 -d 192.168.109.0/24 -j DSCP --set-dscp 33
 check_forward_rule "静态VIP 上传 u32 → DSCP=0" \
     -s 192.168.0.0/16 \
-    -m u32 --u32 "0xc&0x0000FF00=0x00006E00:0x00007700" \
-    -m u32 --u32 "0xc&0x000000FF=0x0000000A:0x00000027" \
+    -m u32 --u32 "0xc&0xff00=0x6e00:0x7700 && 0xc&0xff=0x0a:0x27" \
     -j DSCP --set-dscp 0
 check_forward_rule "静态VIP 下载 u32 → DSCP=32" \
     -d 192.168.0.0/16 \
-    -m u32 --u32 "0x10&0x0000FF00=0x00006E00:0x00007700" \
-    -m u32 --u32 "0x10&0x000000FF=0x0000000A:0x00000027" \
+    -m u32 --u32 "0x10&0xff00=0x6e00:0x7700 && 0x10&0xff=0x0a:0x27" \
     -j DSCP --set-dscp 32
 
 RL_FORWARD_COUNT=0
 check_rate_limit_forward_override() {
     local cfg="$1"
-    local ip dl up
+    local ip dl up enabled comment
 
+    config_get_bool enabled "$cfg" enabled 1
+    [ "$enabled" = 1 ] || return 0
+    config_get comment "$cfg" comment
+    case "$comment" in vip|64) return 0 ;; esac
     config_get ip "$cfg" ip
     config_get dl "$cfg" download 0
     config_get up "$cfg" upload 0
@@ -313,10 +279,10 @@ if [ -r /lib/functions.sh ]; then
     config_load eqos
     config_foreach check_rate_limit_forward_override device
     [ "$RL_FORWARD_COUNT" -gt 0 ] \
-        && ok "限速设备 FORWARD 最终覆盖规则已检查：${RL_FORWARD_COUNT} 个设备" \
-        || info "未配置限速设备，跳过 FORWARD 最终覆盖检查"
+        && ok "限速设备 eqos 最终覆盖规则已检查：${RL_FORWARD_COUNT} 个设备" \
+        || info "未配置限速设备，跳过 eqos 最终覆盖检查"
 else
-    info "/lib/functions.sh 不存在，跳过限速设备 FORWARD 最终覆盖检查"
+    info "/lib/functions.sh 不存在，跳过限速设备 eqos 最终覆盖检查"
 fi
 
 # ─────────────────────────────────────────────────────
@@ -324,7 +290,7 @@ sep
 echo "【4】iptables eqos 链 per-device 规则清单"
 sep
 
-echo "  eqos 链中的 DSCP 规则（FORWARD 规则由上面【3】独立检查）:"
+echo "  eqos 链中的 DSCP 规则:"
 iptables -t mangle -L eqos -v -n 2>/dev/null | grep DSCP | while read line; do
     DSCP=$(echo "$line" | grep -oE 'set 0x[0-9a-f]+' | awk '{print $2}')
     VAL=$(printf "%d" "$DSCP" 2>/dev/null)
@@ -333,8 +299,8 @@ iptables -t mangle -L eqos -v -n 2>/dev/null | grep DSCP | while read line; do
         32) TAG="VIP 下载 → Q32 SP EF" ;;
         31) TAG="限速 上传 → Q31 WRR BE" ;;
         63) TAG="限速 下载 → Q63 WRR BE" ;;
-        1)  TAG="⚠️ DSCP=1 (应在FORWARD不在eqos)" ;;
-        33) TAG="⚠️ DSCP=33 (应在FORWARD不在eqos)" ;;
+        1)  TAG="游戏上传 → Q1 SP" ;;
+        33) TAG="游戏下载 → Q33 SP" ;;
         *)
             if [ "$VAL" -ge 2 ] && [ "$VAL" -le 30 ] 2>/dev/null; then
                 TAG="WRR 普通槽 上传 Q${VAL} WRR AF41"
@@ -577,10 +543,10 @@ _eq_dn() {
 }
 
 # 第一次采样
-A_0=$(_ipt  FORWARD "DSCP set 0x00")   # VIP 上传  (DSCP=0)
-A_32=$(_ipt FORWARD "DSCP set 0x20")   # VIP 下载  (DSCP=32=0x20)
-A_1=$(_ipt  FORWARD "DSCP set 0x01")   # 游戏 上传 (DSCP=1)
-A_33=$(_ipt FORWARD "DSCP set 0x21")   # 游戏 下载 (DSCP=33=0x21)
+A_0=$(_ipt  eqos "DSCP set 0x00")   # VIP 上传  (DSCP=0)
+A_32=$(_ipt eqos "DSCP set 0x20")   # VIP 下载  (DSCP=32=0x20)
+A_1=$(_ipt  eqos "DSCP set 0x01")   # 游戏 上传 (DSCP=1)
+A_33=$(_ipt eqos "DSCP set 0x21")   # 游戏 下载 (DSCP=33=0x21)
 A_UP=$(_eq_up)                          # WRR 普通上传
 A_DN=$(_eq_dn)                          # WRR 普通下载
 A_31=$(_ipt eqos "DSCP set 0x1f")      # 限速 上传 (DSCP=31=0x1f)
@@ -589,10 +555,10 @@ A_63=$(_ipt eqos "DSCP set 0x3f")      # 限速 下载 (DSCP=63=0x3f)
 sleep 3
 
 # 第二次采样
-B_0=$(_ipt  FORWARD "DSCP set 0x00")
-B_32=$(_ipt FORWARD "DSCP set 0x20")
-B_1=$(_ipt  FORWARD "DSCP set 0x01")
-B_33=$(_ipt FORWARD "DSCP set 0x21")
+B_0=$(_ipt  eqos "DSCP set 0x00")
+B_32=$(_ipt eqos "DSCP set 0x20")
+B_1=$(_ipt  eqos "DSCP set 0x01")
+B_33=$(_ipt eqos "DSCP set 0x21")
 B_UP=$(_eq_up)
 B_DN=$(_eq_dn)
 B_31=$(_ipt eqos "DSCP set 0x1f")
@@ -626,39 +592,18 @@ echo "               Q31/Q63 仅限速设备有流量时非零"
 
 # ─────────────────────────────────────────────────────
 sep
-echo "【8】dhcp_mark.sh 兼容性检查"
+echo "【8】eqos-dhcp.sh 兼容性检查"
 sep
 
-# dhcp_mark.sh 现在使用纯确定性哈希（MAC % 29 + 2），无持久化状态文件。
-# 验证 iptables eqos 链中 WRR DSCP 标记是否全部在合法范围 2-30/34-62。
-WRR_RULES=$(iptables -t mangle -L eqos -n 2>/dev/null | grep "DSCP set 0x" | \
-    grep -oE 'set 0x[0-9a-f]+' | awk '{val=strtonum($2); print val}' 2>/dev/null)
-
+# DHCP 设备使用确定性哈希。子链仅允许普通 WRR 槽。
+WRR_RULES=$(iptables -t mangle -L eqos_dhcp -n 2>/dev/null | grep "DSCP set 0x" |
+    grep -oE 'set 0x[0-9a-f]+' | while read -r target hex; do printf '%d\n' "$hex"; done)
 if [ -n "$WRR_RULES" ]; then
-    BAD_WRR=$(echo "$WRR_RULES" | awk '
-        $1 != 0 && $1 != 31 && $1 != 32 && $1 != 63 &&
-        !($1 >= 2 && $1 <= 30) && !($1 >= 34 && $1 <= 62) {bad++}
-        END{print bad+0}')
-    GOOD_WRR=$(echo "$WRR_RULES" | awk '$1>=2 && $1<=30 {u++} $1>=34 && $1<=62 {d++} END{print u+0, d+0}')
-    WRR_UP=$(echo "$GOOD_WRR" | awk '{print $1}')
-    WRR_DN=$(echo "$GOOD_WRR" | awk '{print $2}')
-    info "eqos 链 WRR 规则：上传 Q2-30 共 ${WRR_UP} 条，下载 Q34-62 共 ${WRR_DN} 条"
-    [ "${BAD_WRR:-0}" -eq 0 ] \
-        && ok "eqos 链所有 WRR DSCP 标记在合法范围（2-30 上传 / 34-62 下载）" \
-        || fail "eqos 链发现 $BAD_WRR 条非法 DSCP 标记（不在 2-30/34-62/VIP/限速范围）"
-    info "（dhcp_mark.sh 使用确定性哈希 MAC%%29+2，同一设备 MAC 永远映射到同一 WRR 槽位）"
+    BAD_WRR=$(echo "$WRR_RULES" | awk '!($1 >= 2 && $1 <= 30) && !($1 >= 34 && $1 <= 62) {bad++} END {print bad+0}')
+    [ "$BAD_WRR" -eq 0 ] && ok "DHCP 队列均在 WRR 范围" || fail "DHCP 发现 $BAD_WRR 条越界规则"
 else
-    info "eqos 链无 WRR 标记规则（smarthqos=OFF 或无 DHCP 设备已连接）"
+    info "eqos_dhcp 当前无 WRR 规则"
 fi
-
-
-# 检查 eqos 链中是否有 DSCP=1 或 DSCP=33 规则（应在 FORWARD 不在 eqos）
-BAD1=$(iptables -t mangle -L eqos -n 2>/dev/null | grep -c "DSCP set 0x01")
-BAD33=$(iptables -t mangle -L eqos -n 2>/dev/null | grep -c "DSCP set 0x21")
-[ "$BAD1" -eq 0 ]  && ok "eqos 链中无 DSCP=1 游戏规则（正确在 FORWARD）" \
-                   || fail "eqos 链中有 $BAD1 条 DSCP=1 规则（应在 FORWARD 链）"
-[ "$BAD33" -eq 0 ] && ok "eqos 链中无 DSCP=33 游戏规则（正确在 FORWARD）" \
-                    || fail "eqos 链中有 $BAD33 条 DSCP=33 规则（应在 FORWARD 链）"
 
 # ─────────────────────────────────────────────────────
 sep
@@ -668,6 +613,7 @@ TOTAL=$((PASS + FAIL))
 echo "  通过: $PASS / $TOTAL"
 echo "  失败: $FAIL / $TOTAL"
 [ "$FAIL" -eq 0 ] \
-    && echo "  🎉 全部验证通过 — QoS 队列逻辑 100% 正确" \
+    && echo "  本次检查全部通过" \
     || echo "  ⚠️  存在 $FAIL 项异常，请对照上方输出排查"
 echo ""
+[ "$FAIL" -eq 0 ]

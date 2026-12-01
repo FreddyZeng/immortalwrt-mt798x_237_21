@@ -4,8 +4,15 @@
 START=50
 USE_PROCD=1
 
+extra_command "dhcp_reconcile" "Refresh EQOS classification from current DHCP leases"
+
 EQOS_LOCK="/var/lock/eqos_init.lock"
+EQOS_STATE="/var/run/eqos"
 BOOT_DIAG_LOG="/var/log/boot_net_diag.log"
+
+. /lib/functions/eqos-wan.sh
+. /lib/functions/eqos-dhcp.sh
+. /lib/functions/eqos-policy.sh
 
 iptables() {
 	command iptables -w 10 "$@"
@@ -16,22 +23,22 @@ ip6tables() {
 }
 
 eqos_lock() {
-	local wait_sec=0
-	mkdir -p /var/lock 2>/dev/null
+	local attempts=0
+	mkdir -p /var/lock "$EQOS_STATE" || return 1
 	exec 8>"$EQOS_LOCK"
-	while ! flock -xn 8 2>/dev/null; do
-		wait_sec=$((wait_sec + 1))
-		if [ "$wait_sec" -ge 30 ]; then
-			log_debug "[EQOS-LOCK] WARN: timeout waiting for $EQOS_LOCK"
+	while ! flock -xn 8; do
+		attempts=$((attempts + 1))
+		if [ "$attempts" -ge 30 ]; then
+			log_debug "timed out waiting for $EQOS_LOCK"
+			exec 8>&-
 			return 1
 		fi
 		sleep 1
 	done
-	return 0
 }
 
 eqos_unlock() {
-	flock -u 8 2>/dev/null || true
+	exec 8>&-
 }
 
 log_debug() {
@@ -45,215 +52,202 @@ log_boot_diag() {
 	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][eqos-init] $*" >> "$BOOT_DIAG_LOG" 2>/dev/null
 }
 
-cleanup_loadbalance_rules() {
-	local interfaces="$1"
-	local count i var ipaddr
-	local tproxy_mark_guard="-m mark ! --mark 0x8000/0x8000"
+parse_device() {
+	local cfg="$1" enabled ip download upload comment mac binding kind=regular
 
-	[ -n "$interfaces" ] || {
-		log_debug "[EQOS-B014-01] skip loadbalance cleanup: empty interface list"
-		return 0
-	}
+	config_get_bool enabled "$cfg" enabled 1
+	[ "$enabled" = 1 ] || return 0
+	config_get ip "$cfg" ip
+	config_get mac "$cfg" mac
+	config_get download "$cfg" download 0
+	config_get upload "$cfg" upload 0
+	config_get comment "$cfg" comment
+	config_get binding "$cfg" interfacename
+	[ -n "$ip$mac" ] || return 0
 
-	count=$(echo "$interfaces" | tr ',' ' ' | wc -w | tr -d ' ')
-	[ "${count:-0}" -gt 0 ] || {
-		log_debug "[EQOS-B014-02] skip loadbalance cleanup: interface_count=$count"
-		return 0
-	}
-
-	log_debug "[EQOS-B014-03] cleanup loadbalance rules: interfaces=$interfaces count=$count"
-	i=0
-	for var in $(echo "$interfaces" | tr ',' ' '); do
-		ipaddr=$(ip route show default dev "$var" 2>/dev/null | awk 'NR==1 {print $3}')
-		log_debug "[EQOS-B016-01] cleanup_loadbalance_rules: iface=$var gateway=$ipaddr"
-		while iptables -t mangle -D PREROUTING -i br-lan \
-			$tproxy_mark_guard \
-			-m conntrack --ctstate NEW \
-			-m statistic --mode nth --every "$count" --packet "$i" \
-			-j CONNMARK --set-mark 2"$i" 2>/dev/null; do :; done
-		while iptables -t mangle -D PREROUTING -i br-lan \
-			-m conntrack --ctstate NEW \
-			-m statistic --mode nth --every "$count" --packet "$i" \
-			-j CONNMARK --set-mark 2"$i" 2>/dev/null; do :; done
-		while iptables -t mangle -D PREROUTING -i br-lan \
-			$tproxy_mark_guard \
-			-m connmark --mark 2"$i" -j MARK --set-mark 2"$i" 2>/dev/null; do :; done
-		while iptables -t mangle -D PREROUTING -i br-lan \
-			-m connmark --mark 2"$i" -j MARK --set-mark 2"$i" 2>/dev/null; do :; done
-		if [ -n "$ipaddr" ]; then
-			while iptables -t mangle -D PREROUTING \
-				$tproxy_mark_guard \
-				-m conntrack --ctstate NEW -d "$ipaddr/24" \
-				-j MARK --set-mark 2"$i" 2>/dev/null; do :; done
-			while iptables -t mangle -D PREROUTING \
-				-m conntrack --ctstate NEW -d "$ipaddr/24" \
-				-j MARK --set-mark 2"$i" 2>/dev/null; do :; done
-		fi
-		ip route del default table 2"$i"0 2>/dev/null
-		ip rule del fwmark 2"$i" table 2"$i"0 2>/dev/null
-		i=$((i + 1))
-	done
-
-	while iptables -t mangle -D PREROUTING -p tcp --dport 443 \
-		$tproxy_mark_guard \
-		-m conntrack --ctstate NEW -j MARK --set-mark 20 2>/dev/null; do :; done
-	while iptables -t mangle -D PREROUTING -p tcp --dport 443 \
-		-m conntrack --ctstate NEW -j MARK --set-mark 20 2>/dev/null; do :; done
-	while iptables -t mangle -D PREROUTING -p udp --dport 443 \
-		$tproxy_mark_guard \
-		-m conntrack --ctstate NEW -j MARK --set-mark 20 2>/dev/null; do :; done
-	while iptables -t mangle -D PREROUTING -p udp --dport 443 \
-		-m conntrack --ctstate NEW -j MARK --set-mark 20 2>/dev/null; do :; done
-	while iptables -t mangle -D POSTROUTING \
-		-m conntrack --ctstate NEW -j CONNMARK --save-mark 2>/dev/null; do :; done
-	while iptables -t mangle -D PREROUTING -i br-lan \
-		$tproxy_mark_guard \
-		-m conntrack --ctstate ESTABLISHED,RELATED \
-		-j CONNMARK --restore-mark 2>/dev/null; do :; done
-	while iptables -t mangle -D PREROUTING -i br-lan \
-		-m conntrack --ctstate ESTABLISHED,RELATED \
-		-j CONNMARK --restore-mark 2>/dev/null; do :; done
-	ip route flush cache
-	log_debug "[EQOS-B014-04] cleanup loadbalance rules done: interfaces=$interfaces"
-}
-
-install_dhcp_hotplug() {
-	local hook="/etc/hotplug.d/dhcp/99-eqos"
-	local tmp="/tmp/99-eqos.$$"
-
-	cat << 'EOF' > "$tmp"
-#!/bin/sh
-
-# 只有在新增 DHCP 租约时才执行操作
-if [ "$ACTION" = "add" ]; then
-    /etc/init.d/dhcp_mark.sh eqos init
-fi
-EOF
-
-	if [ -f "$hook" ] && cmp -s "$tmp" "$hook"; then
-		rm -f "$tmp"
-		log_debug "[EQOS-B014-06] keep DHCP hotplug hook unchanged: hook=$hook"
+	if [ -n "$ip" ] && ! echo "$ip" | awk -F. '
+		{
+			if (NF != 4 || NR != 1) exit 1
+			for (i=1;i<=4;i++) if ($i !~ /^[0-9]+$/ || $i > 255) exit 1
+			valid=1
+		}
+		END { if (!valid) exit 1 }
+	'; then
+		device_error=1
 		return 0
 	fi
+	if [ -n "$mac" ] && ! echo "$mac" | grep -Eiq '^([0-9a-f]{2}:){5}[0-9a-f]{2}$'; then
+		device_error=1
+		return 0
+	fi
+	case "$download:$upload" in
+		*[!0-9:]*|:*|*:) device_error=1; return 0 ;;
+	esac
+	case "$binding" in
+		*[!0-9]*) device_error=1; return 0 ;;
+	esac
+	if [ "$comment" = vip ] || [ "$comment" = 64 ]; then
+		kind=vip
+	elif [ "$download" -ne 0 ] || [ "$upload" -ne 0 ]; then
+		kind=limited
+	fi
 
-	mv "$tmp" "$hook"
-	chmod +x "$hook"
-	log_debug "[EQOS-B014-07] install DHCP hotplug hook without dnsmasq restart: hook=$hook"
+	printf '%s %s %s %s %s %s\n' "${ip:--}" "$download" "$upload" "$kind" \
+		"$(echo "${mac:--}" | tr 'A-F' 'a-f')" "${binding:--}" >> "$clients"
 }
 
-parse_device() {
-	local cfg="$1"
+stop_locked() {
+	local wan_policy_changed=0 affected rc=0
+	loadbalance "" /dev/null || rc=1
+	eqos_ipv4_rules /dev/null 0 0 || rc=1
+	rm -f "$EQOS_STATE/active"
+	eqos stop || rc=1
+	eqos_prepare_ipv4_policy /dev/null && eqos_publish_ipv4_policy || return 1
+	if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ "$wan_policy_changed" = 1 ]; then
+		affected="$(eqos_lan_prefixes)"
+		if [ -f "$EQOS_STATE/clients" ]; then
+			affected="$(printf '%s\n' "$affected"; eqos_changed_addrs "$EQOS_STATE/clients" /dev/null)"
+		fi
+		eqos_rebind_ipv4 "$affected" || return 1
+	fi
+	[ "$rc" = 0 ] || return "$rc"
+	rm -f "$EQOS_STATE/installing" "$EQOS_STATE/clients" "$EQOS_STATE/dhcp-applied"
+	log_boot_diag "policy stopped"
+}
 
-	local enabled
-	config_get_bool enabled "$cfg" "enabled" "1"
-	[ "$enabled" -eq "1" ] || return 1
-	
+apply_locked() {
+	local enabled download upload interfaces ipv6 smarthqos i
+	local clients="$EQOS_STATE/clients-next" device_error=0
+	local ip dl up kind mac binding previous="$EQOS_STATE/clients"
+	local affected wan_policy_changed=0
+	config_load eqos
+	config_get_bool enabled config enabled 0
+	if [ "$enabled" != 1 ]; then
+		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ]; then
+			stop_locked
+		fi
+		return $?
+	fi
 
-	local ip download upload comment mac interfacename
-	config_get ip "$cfg" ip
-	config_get download "$cfg" "download"
-	config_get upload "$cfg" "upload"
-	config_get comment "$cfg" "comment"
-	config_get mac "$cfg" "mac"
-	config_get interfacename "$cfg" "interfacename"
-	eqos add "$ip" "$download" "$upload" "$comment" "$mac" "$interfacename"
+	config_get download config download 0
+	config_get upload config upload 0
+	config_get interfaces config interface
+	config_get_bool ipv6 config ipv6enabled 0
+	config_get_bool smarthqos config smarthqos 0
+
+	: > "$clients" || return 1
+	config_foreach parse_device device
+	if [ "$device_error" = 1 ]; then
+		log_boot_diag "invalid device configuration, keeping previous policy"
+		return 1
+	fi
+	eqos_prepare_ipv4_policy "$clients" || return 1
+	loadbalance "$interfaces" "$clients" || return 1
+	: > "$EQOS_STATE/installing" || return 1
+	rm -f "$EQOS_STATE/active"
+	eqos start "$download" "$upload" || return 1
+
+	ip6tables -t mangle -N eqos 2>/dev/null || true
+	ebtables -t nat -N eqos 2>/dev/null || true
+	while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
+	while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
+	ip6tables -t mangle -F eqos
+	ebtables -t nat -F eqos
+	if [ "$ipv6" = 1 ]; then
+		ebtables -t nat -A POSTROUTING -p ipv6 -j eqos || return 1
+		ip6tables -t mangle -A FORWARD -j eqos || return 1
+	fi
+
+	if [ "$smarthqos" = 1 ]; then
+		for i in $(seq 2 30); do
+			if [ "$upload" -ne 0 ]; then
+				echo 2 1 "$((upload * 225))" 1 "$((upload * 1000))" 4 1 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+			else
+				echo 2 0 0 0 0 4 4 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+			fi
+		done
+		for i in $(seq 34 62); do
+			if [ "$download" -ne 0 ]; then
+				echo 3 1 "$((download * 200))" 1 "$((download * 1000))" 4 1 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+			else
+				echo 3 0 0 0 0 4 4 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+			fi
+		done
+	fi
+
+	while read -r ip dl up kind mac binding; do
+		[ "$ip" != "-" ] || ip=""
+		[ "$mac" != "-" ] || mac=""
+		eqos add "$ip" "$dl" "$up" "$kind" "$mac" "$ipv6" || return 1
+	done < "$clients"
+
+	if [ "$ipv6" = 1 ]; then
+		ip6tables -t mangle -A eqos -i br-lan -j DSCP --set-dscp 0 || return 1
+		ip6tables -t mangle -A eqos -o br-lan -j DSCP --set-dscp 0 || return 1
+		ip6tables -t mangle -A eqos -m mark --mark 0 -j MARK --set-mark 2 || return 1
+		ebtables -t nat -A eqos -p ipv6 --mark 0 -j mark --mark-set 34 || return 1
+	fi
+	eqos_ipv4_rules "$clients" "$smarthqos" 1 || return 1
+	eqos_publish_ipv4_policy || return 1
+	echo 1 > /sys/kernel/debug/hnat/qos_toggle || return 1
+	if [ "$smarthqos" = 1 ]; then
+		eqos_dhcp_rules "$clients" "$ipv6" || return 1
+	elif [ -f "$EQOS_STATE/dhcp-applied" ]; then
+		eqos_rebind_ipv4 "$(eqos_changed_addrs "$EQOS_STATE/dhcp-applied" /dev/null)" || return 1
+		rm -f "$EQOS_STATE/dhcp-applied"
+	fi
+
+	[ -f "$previous" ] || previous=/dev/null
+	affected="$(eqos_changed_addrs "$previous" "$clients")"
+	if [ "$previous" = /dev/null ] || [ "$wan_policy_changed" = 1 ]; then
+		affected="$(printf '%s\n' "$affected"; eqos_lan_prefixes)"
+	fi
+	eqos_rebind_ipv4 "$affected" || return 1
+
+	mv -f "$clients" "$EQOS_STATE/clients" || return 1
+	echo "$smarthqos $ipv6" > "$EQOS_STATE/active" || return 1
+	rm -f "$EQOS_STATE/installing"
+	log_boot_diag "policy applied (smarthqos=$smarthqos ipv6=$ipv6)"
 }
 
 start_service() {
+	local rc
 	eqos_lock || return 1
-	config_load "eqos"
-
-	local enabled
-	config_get_bool enabled "config" "enabled" "0"
-	if [ "$enabled" -ne "1" ]; then
-		eqos_unlock
-		return 1
+	apply_locked
+	rc=$?
+	if [ "$rc" != 0 ]; then
+		log_boot_diag "policy apply failed (rc=$rc)"
+		if [ -f "$EQOS_STATE/installing" ]; then
+			stop_locked || log_boot_diag "failed to detach partial policy; retry required"
+		fi
 	fi
-	log_boot_diag "start_service begin"
-	
-	local download upload comment
-	config_get download "config" "download" "0"
-	config_get upload "config" "upload" "0"
-	config_get comment "config" "comment"
-	config_get_bool smarthqos "config" "smarthqos" "0"
-	config_get interface "config" "interface"
-	eqos start "$download" "$upload" "$comment" 
-	
-        local ipv6enabled
-        config_get_bool ipv6enabled "config" "ipv6enabled" "0"
-        ip6tables -t mangle -N eqos 2>/dev/null
-        ip6tables -t mangle -F eqos
-        ebtables -t nat  -N eqos 2>/dev/null
-        ebtables -t nat  -F eqos
-        if [ "$ipv6enabled" -eq "1" ]; then
-        log_debug "[EQOS-B014-05] rebuild IPv6 eqos jumps: ipv6enabled=$ipv6enabled"
-        while ebtables -t nat -D POSTROUTING -j eqos -p ipv6 2>/dev/null; do :; done
-        ebtables -t nat -A POSTROUTING -j eqos -p ipv6
-        while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
-        ip6tables -t mangle -A FORWARD -j eqos
-        fi
-
-        if [ "$smarthqos" -eq "1" ]; then
-        # Q2-Q30: per-user upload WRR (sch2). Always bind to sch2 regardless of rate.
-        # BUG FIX: when upload=0, previously skipped → queues stayed on sch0 (SP)!
-        for i in $(seq 2 30); do
-            if [ "${upload:-0}" -ne "0" ]; then
-                echo 2 1 $(($upload*225)) 1 $(($upload*1000)) 4 1 > /sys/kernel/debug/hnat/qdma_txq$i
-            else
-                echo 2 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i
-            fi
-        done
-        # Q34-Q62: per-user download WRR (sch3). Same guard as above.
-        for i in $(seq 34 62); do
-            if [ "${download:-0}" -ne "0" ]; then
-                echo 3 1 $(($download*200)) 1 $(($download*1000)) 4 1 > /sys/kernel/debug/hnat/qdma_txq$i
-            else
-                echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i
-            fi
-        done
-        fi
-
-	        if [ -n "$interface" ]; then
-		cleanup_loadbalance_rules "$interface"
-		bash /usr/sbin/loadbalance "$interface"
-	        fi
-        config_foreach parse_device "device"
-
-        # IPv6 fallback queue assignment — MUST be appended AFTER config_foreach
-        # so all per-device MAC MARK rules (inserted at HEAD with -I eqos 1) are
-        # already in place.  The --mark 0 guard fires ONLY for packets whose mark
-        # was not set by any per-device rule, routing them to Q2/Q34 WRR AF41
-        # instead of Q0 VIP SP (which would happen with mark=0 in HQOS mode).
-        # ip6tables FORWARD uses set-dscp 0 intentionally: dscp=0 lets HNAT read
-        # qid from skb->mark; dscp≠0 would override skb->mark and break isolation.
-        ip6tables -t mangle -A eqos \
-                -m mark --mark 0 -j MARK --set-mark 2
-        ebtables -t nat -A eqos -p ipv6 \
-                -m mark --mark 0 -j mark --mark-set 34
-        log_debug "[EQOS-B014-13] IPv6 fallback mark rules installed: upload=Q2 download=Q34"
-
-        if [ "$smarthqos" -eq "1" ]; then
-        install_dhcp_hotplug
-        /etc/init.d/dhcp_mark.sh eqos init
-        fi   
-	log_boot_diag "start_service done (smarthqos=${smarthqos:-0} ipv6=${ipv6enabled:-0} iface=${interface:-none})"
 	eqos_unlock
+	return "$rc"
 }
 
 stop_service() {
-	eqos_lock || true
-	config_load "eqos"
-	local interface
-	config_get interface "config" "interface"
-	cleanup_loadbalance_rules "$interface"
-	eqos stop
-	rm -f /etc/hotplug.d/dhcp/99-eqos
+	local rc
+	eqos_lock || return 1
+	stop_locked
+	rc=$?
 	eqos_unlock
+	return "$rc"
 }
 
 reload_service() {
-	stop
-	start
+	start_service
+}
+
+dhcp_reconcile() {
+	local smarthqos ipv6 rc=0
+	eqos_lock || return 1
+	if [ -r "$EQOS_STATE/active" ] &&
+	   read -r smarthqos ipv6 < "$EQOS_STATE/active" && [ "$smarthqos" = 1 ]; then
+		eqos_dhcp_rules "$EQOS_STATE/clients" "$ipv6"
+		rc=$?
+	fi
+	eqos_unlock
+	return "$rc"
 }
 
 service_triggers() {

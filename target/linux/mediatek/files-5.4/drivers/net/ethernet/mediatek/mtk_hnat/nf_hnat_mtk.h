@@ -37,7 +37,7 @@ struct hnat_desc {
 	u32 rxid : 2;
 	u32 wcid : 10;
 	u32 bssid : 6;
-	u32 resv5 : 20;
+	u32 ipv4_rule_gen : 20;
 	u32 magic_tag_protect : 16;
 } __packed;
 #else

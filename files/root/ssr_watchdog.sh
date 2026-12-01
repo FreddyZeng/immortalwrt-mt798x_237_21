@@ -50,21 +50,10 @@ done
 # 如果代码执行到这里，说明循环跑完了 5 次且全部失败
 if [ $FAIL_COUNT -eq $MAX_FAIL ]; then
     # 记录日志并先保存故障现场快照（方便事后排查原因）
-    echo "[$(date)] SSR Check failed 5 times. Capturing diag snapshot & restarting..." >> /var/log/ssr_watchdog.log
+    echo "[$(date)] SSR Check failed 5 times. Capturing diagnostic snapshot before recovery check." >> /var/log/ssr_watchdog.log
     [ -x /usr/bin/boot-net-diag.sh ] && /usr/bin/boot-net-diag.sh snapshot "watchdog-fail" /var/log/boot_net_diag_fail.log >/dev/null 2>&1
 
-    # 先检查 MosDNS 是否异常；若 MosDNS 已开启但未监听，先恢复 MosDNS
-    if [ "$(uci -q get mosdns.config.enabled)" = "1" ]; then
-        if ! pgrep -x mosdns >/dev/null 2>&1 || \
-           ! (netstat -unlp 2>/dev/null | grep -q "/mosdns" || netstat -tlnp 2>/dev/null | grep -q "/mosdns"); then
-            echo "[$(date)] MosDNS unhealthy during watchdog check, restarting MosDNS first..." >> /var/log/ssr_watchdog.log
-            /etc/init.d/mosdns restart
-            sleep 5
-        fi
-    fi
-
-    # 执行重启
-    /etc/init.d/shadowsocksr stop
-    sleep 10
-    /etc/init.d/shadowsocksr start
+    . /lib/functions/mosdns-health.sh
+    mosdns_recover || logger -t ssr-watchdog "MosDNS recovery failed"
+    /etc/init.d/shadowsocksr recover watchdog || logger -t ssr-watchdog "SSR recovery deferred or failed"
 fi

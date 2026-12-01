@@ -15,8 +15,8 @@
 ```sh
 sh -n package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/eqos
 sh -n package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/eqos
-bash -n package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/loadbalance
-sh -n package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/dhcp_mark.sh
+sh -n package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-wan.sh
+sh -n package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-dhcp.sh
 sh test/qos-regression.sh
 ```
 
@@ -44,32 +44,19 @@ sh test/qos-regression.sh
 
 **IPv6 默认（无 MAC 规则的设备）**：ip6tables eqos `--mark 0 → mark=2`（上传），ebtables eqos `--mark 0 → mark=34`（下载）
 
-### 2c. 关键架构约束
+### 2c. 分类验收
 
-- iptables FORWARD 使用 `DSCP --set-dscp` 直接标记，不使用 CONNMARK 位掩码做 QoS 分类。
-- ip6tables FORWARD 设置 `--set-dscp 0`（故意），让 HNAT 从 `skb->mark` 读 QID；若 dscp≠0 则 HNAT 覆盖 mark 导致 per-device 隔离失效。
-- 限速设备使用 iptables FORWARD DSCP=31/63 最终覆盖规则，保证即使命中 109 小包/静态 VIP 规则仍进入限速队列。
-- HNAT `hnat_hqos_ipv4_queue_matches()` 在 `iph->tos==0`（VIP Q0）时快速返回 true，防止 keepalive 包的 ct->mark 污染 skb->mark 导致误判。
+- IPv4 静态和手动 VIP 两方向都进入专属队列。以 DSCP 0 且路由 mark 非零的上传为对照。
+- CAKE `diffserv8` 验证 Tin 7 与 Tin 6。109 UDP 用 299、300、301 字节对照，并验证 TCP、默认 Voice、wash、fwmark 和显式 RTT。
+- 两台设备配置 10 与 100 Mbit/s。检查 Q31/Q63 各方向共享最大速率，删除最大值设备后重新计算。
 
-### 2d. 零遗留标记确认
+## 3. 多 WAN 路由切换与失败
 
-- `0x01/0x01` 在所有脚本和内核代码中不得出现（旧 SSR Plus TProxy mark，已清零）。
-- `0x8000/0x8000` 是 TProxy 双锁防护标记，`loadbalance` 和 `eqos add` WAN 接口绑定规则必须带 `-m mark ! --mark 0x8000/0x8000`。
+执行 `sh test/test-route-lookup.sh`，验证独立网关、默认设备路由、缩减列表和禁用。目标系统还要验证换网关、移除设备绑定、故障发布回滚，以及已存在 TProxy 标记时保留软件接管。
 
-## 3. 多 WAN 接口 CONNMARK 负载均衡测试
-<!-- CID: C-FQOS01-05 | BID: B-009 | commit: pending | 日期: 2026-05-02 -->
+## 4. DHCP 订阅与更新
 
-> **注**: CONNMARK 在当前架构中仅用于多 WAN 负载均衡（不用于 QoS 分类）。
-
-- `loadbalance` 的 PREROUTING NEW 连接使用 `CONNMARK --set-mark 2{idx}` 绑定到指定 WAN 路由表。
-- `loadbalance` 的 POSTROUTING `CONNMARK --save-mark` 把 skb->mark 保存到 ct->mark，供 ESTABLISHED 连接恢复。
-- `loadbalance` 和 `eqos add` 的 CONNMARK --restore-mark 规则必须带 `-m mark ! --mark 0x8000/0x8000` 保护 SSR Plus TProxy 流量。
-- 验证 CONNMARK mark 格式：`2{idx}` = 20、21、22（idx=0,1,2），与 mwan3 bits[15:8] (0xFF00) 无冲突。
-
-## 4. loadbalance POSIX 兼容性测试
-<!-- CID: C-FQOS01-05 | BID: B-009 | commit: pending | 日期: 2026-05-02 -->
-- `bash -n /usr/sbin/loadbalance` 必须通过（bash 语法检查；loadbalance 使用 bash 数组和 let，不兼容 POSIX sh）。
-- 在 busybox ash 环境下通过 `bash /usr/sbin/loadbalance pppoe-wan,pppoe-wan2` 不得报错。
+从冷启动检查 dnsmasq 使用已预装的 DHCP hook。重复触发租约、回收地址和重分配 MAC，确认只保留当前租约对应的规则。
 
 ## 5. 宽基线链顺序与遗留脚本回归测试
 <!-- CID: C-FQOS01-07 | BID: B-010 | commit: pending | 日期: 2026-05-03 -->
@@ -83,28 +70,10 @@ sh test/qos-regression.sh
 - `target/linux/mediatek/mt7986/config-5.4` 与 `n60_pro_config_full_new` 不得出现 `CONFIG_*=y/m` 后跟行内注释的配置行。
 - `install_all_files` 必须通过 `sh -n`，必须先检查 `/etc/pre_install` 目录和 `*.ipk` 是否存在，且 `opkg install` 失败时必须返回非零并保留目录。
 
-## 7. 多 WAN 接口触发器回归测试
-<!-- CID: C-FQOS01-09 | BID: B-012 | commit: pending | 日期: 2026-05-03 -->
-- `init.d/eqos` 的 `service_triggers()` 必须读取 `eqos.config.interface` 并循环注册 trigger，不能只硬编码 `wan/wan2/wan3`。
-- 未配置接口列表时必须有 `wan..wan8` 兜底；sqm trigger 必须有 `/etc/init.d/sqm` 可执行检查。
+## 7. 多 WAN 与 SSR 恢复旅程
 
-## 8. 新队列布局回归测试
-<!-- CID: C-FQOS01-10 | BID: B-013 | commit: pending | 日期: 2026-05-06 -->
-- DHCP 自动 WRR 只能分配 `2-30`，下载映射只能为 `34-62`；超过 29 个设备时共享普通 WRR 槽位，禁止使用 `31/63`。
-- `dhcp_mark.sh` 必须同时按 IP 和 MAC（`grep -qxF`，精确全行匹配）跳过 UCI 中显式配置的 VIP/限速设备，避免覆盖 `eqos add` 管理的规则。
-- `eqos add` 在状态切换前必须清理同一 MAC 的所有 IPv6 WRR/限速旧规则（seq 2-31/34-63 循环删除），再安装新状态规则。
-- 显式限速设备必须拥有精确 IP 的 FORWARD 最终覆盖规则（DSCP=31/63），保证即使命中 109 小包或静态 VIP 规则，最终仍进入 Q31/Q63；状态切换和 stop/start 必须清理旧覆盖规则（`/tmp/rl_forward_ips` 持久化）。
-- MAC-only 设备必须用 MAC 作为 WRR hash key，IPv4 DSCP 规则必须在 IP 非空时才安装。
-- HNAT `mtk_hnat_dscp_update()` 在 HQOS+dscp_en 模式下必须比较 `hnat_hqos_ipv4_qid(entry)` 与 `skb_qid`（基于 iph->tos 推导），不能把合法出口 DSCP 重标记误判为队列变化。
-
-## 9. SSR Plus/TProxy 兼容回归测试
-<!-- CID: C-FQOS01-11 | BID: B-014 | commit: pending | 日期: 2026-05-06 -->
-- `init.d/eqos` 禁止执行 `iptables -t mangle -F PREROUTING`，避免清空 SSR Plus、PassWall、OpenClash 等透明代理/TProxy 规则。
-- eqos 多 WAN 负载均衡重建时只能删除自己安装的精确 PREROUTING/POSTROUTING 规则，再调用 `loadbalance` 重建。
-- `loadbalance` 和 `eqos add` WAN 接口绑定的 PREROUTING mark/CONNMARK 规则必须带 `-m mark ! --mark 0x8000/0x8000`，不能覆盖 SSR Plus UDP TProxy 的 `fwmark 0x8000/0x8000`（bit15 专用）。
-- `init.d/eqos` 安装 `/etc/hotplug.d/dhcp/99-eqos` 时不得重启 dnsmasq，避免与 SSR Plus 重建 dnsmasq.d 竞争。
-- `iface/10-eqos` 只能在配置的 eqos WAN/loadbalance 接口 `ifup` 时触发 `/etc/init.d/eqos start`，不得因 `lan/iptv/zerotier/loopback` 等接口事件反复重建 mangle 规则。
-- 内核双钩子 TProxy 防护：`mtk_hnat_tproxy_protection_v4`（NF_IP_PRI_MANGLE+1）首包 memset FOE 并写 ct->mark|=0x8000；`mtk_hnat_tproxy_connmark_check_v4`（INT_MIN+1，从 pre_routing 调用）后续包通过 ct->mark 检测提前 memset FOE，消除 UNBIND 可见窗口。
-- 诊断日志必须包含 `[EQOS-B014-*]`，用于在路由器上通过 `logread` 追踪清理过程。
-- IPv6 `eqos` 链创建和 `FORWARD`/`POSTROUTING` jump 重建必须幂等，不能产生 chain already exists 噪声或重复 jump。
-- IPv6 fallback mark 规则（`--mark 0 → mark=2/34`）必须在 `config_foreach parse_device` 之后追加（init.d/eqos），不能放在 `iptables_start_inital()`（会被 `ip6tables -F eqos` 清除）。
+- 默认 WAN 与已配置 WAN 始终触发相应的重查。核对 `ifup`、路由更新和 `ifdown`。
+- 冷启动分别延迟 WAN、时钟和 MosDNS。确认开机诊断采证后复核服务，已恢复的服务继续运行。
+- 在 TCP 与 DNS 已工作时切换 SSR UDP。覆盖同主节点、独立节点、未监听、策略路由失败、显式接口缺失和监听进程退出。失败后从客户端核对 TCP 与 DNS。
+- 应用前建立普通直连、VIP 和将被代理的连接。切换后分别核对 FOE、QDMA 队列、CAKE tin 和 TProxy 包计数。验证旧 keepalive 遇到复用槽位时保持新条目。
+- 将 TurboACC 防火墙提交故障注入一次，再以相同配置重试。校验实际 NAT 规则后才能结束。

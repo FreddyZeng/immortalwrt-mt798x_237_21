@@ -6,27 +6,30 @@ PROJ_ROOT="$(CDPATH= cd -- "$ROOT/.." && pwd)"
 
 HNAT_HOOK="$ROOT/target/linux/mediatek/files-5.4/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c"
 BCM_FC="$ROOT/target/linux/generic/pending-5.4/682-add-bcm-fullconenat-support.patch"
-CAKE_MERGED="$ROOT/target/linux/mediatek/patches-5.4/9999997-merged-cake-fixes.patch"
+CAKE_POLICY="$ROOT/target/linux/mediatek/patches-5.4/9999998-eqos-cake-priority-policy.patch"
 TURBOACC="$ROOT/package/mtk/applications/luci-app-turboacc-mtk/root/etc/init.d/turboacc"
 EQOS_INIT="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/eqos"
 EQOS_BIN="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/eqos"
-LOADBALANCE="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/loadbalance"
-DHCP_MARK="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/dhcp_mark.sh"
+LOADBALANCE="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-wan.sh"
+DHCP_MARK="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-dhcp.sh"
 V2RAY_GEO_MK="$ROOT/package/v2ray-geodata/Makefile"
 BOOT_DIAG_SH="$ROOT/files/usr/bin/boot-net-diag.sh"
 BOOT_DIAG_INIT="$ROOT/files/etc/init.d/boot-net-diag"
 BOOT_DIAG_UCI="$ROOT/files/etc/uci-defaults/99-enable-boot-net-diag"
 SSR_WATCHDOG="$ROOT/files/root/ssr_watchdog.sh"
 
-MOSDNS_INIT="$PROJ_ROOT/packages/mosdns/luci-app-mosdns/root/etc/init.d/mosdns"
-MOSDNS_HOTPLUG="$PROJ_ROOT/packages/mosdns/luci-app-mosdns/root/etc/hotplug.d/iface/99-mosdns"
-MOSDNS_SH="$PROJ_ROOT/packages/mosdns/luci-app-mosdns/root/usr/share/mosdns/mosdns.sh"
+MOSDNS_FEED="${PACKAGES_FEED:-$PROJ_ROOT/packages}"
+SSR_FEED="${SSR_FEED:-$PROJ_ROOT/luci}"
 
-SSR_INIT="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/etc/init.d/shadowsocksr"
-SSR_RULES="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/usr/bin/ssr-rules"
-SSR_HOTPLUG="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/etc/hotplug.d/iface/99-shadowsocksr"
-SSR_GEN_LUA="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gen_config.lua"
-SSR_GFW="$PROJ_ROOT/luci/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gfw2ipset.sh"
+MOSDNS_INIT="$MOSDNS_FEED/mosdns/luci-app-mosdns/root/etc/init.d/mosdns"
+MOSDNS_HOTPLUG="$MOSDNS_FEED/mosdns/luci-app-mosdns/root/etc/hotplug.d/iface/99-mosdns"
+MOSDNS_SH="$MOSDNS_FEED/mosdns/luci-app-mosdns/root/usr/share/mosdns/mosdns.sh"
+
+SSR_INIT="$SSR_FEED/applications/luci-app-ssr-plus/root/etc/init.d/shadowsocksr"
+SSR_RULES="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/bin/ssr-rules"
+SSR_HOTPLUG="$SSR_FEED/applications/luci-app-ssr-plus/root/etc/hotplug.d/iface/99-shadowsocksr"
+SSR_GEN_LUA="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gen_config.lua"
+SSR_GFW="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gfw2ipset.sh"
 
 fail() {
 	echo "FAIL: $*" >&2
@@ -48,7 +51,7 @@ for f in "$TURBOACC" "$EQOS_INIT" "$EQOS_BIN" "$DHCP_MARK" \
          "$BOOT_DIAG_SH" "$BOOT_DIAG_INIT" "$BOOT_DIAG_UCI" "$SSR_WATCHDOG"; do
 	sh -n "$f" || fail "syntax error in $f"
 done
-bash -n "$LOADBALANCE" || fail "bash syntax error in $LOADBALANCE"
+sh -n "$LOADBALANCE" || fail "syntax error in $LOADBALANCE"
 
 # 2. Executable permissions on new scripts
 [ -x "$BOOT_DIAG_SH" ] || fail "$BOOT_DIAG_SH must be executable"
@@ -59,26 +62,26 @@ bash -n "$LOADBALANCE" || fail "bash syntax error in $LOADBALANCE"
 contains 'IS_SPACE_AVAILABLE_HEAD(skb)' "$HNAT_HOOK" "HNAT tproxy hook must check headroom before reading/writing skb_hnat fields"
 contains 'skb_hnat_alg(skb) = 1;' "$HNAT_HOOK" "HNAT tproxy hook must set skb_hnat_alg=1"
 contains 'skb_hnat_ppe(skb) >= CFG_PPE_NUM' "$HNAT_HOOK" "HNAT tproxy hook must bounds-check ppe/entry"
-contains 'entry->bfib1.udp != (iph->protocol == IPPROTO_UDP)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must verify L4 protocol"
-contains 'if (IS_IPV4_HNAPT(entry))' "$HNAT_HOOK" "HNAT tproxy Tier-2 must only compare sport/dport on 5-tuple HNAPT entries"
+contains 'entry->bfib1.udp == (tuple->dst.protonum == IPPROTO_UDP)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must verify L4 protocol"
+contains 'hnat_ipv4_tuple_matches(entry, &tuple)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must only compare sport/dport on 5-tuple HNAPT entries"
 contains 'spin_lock_bh(&hnat_priv->entry_lock);' "$HNAT_HOOK" "HNAT tproxy hook must lock entry_lock with _bh"
 
 # 4. Broadcom Fullcone NAT fixes
 contains 'u_int32_t newport, tmpport;' "$BCM_FC" "Broadcom Fullcone port loop must use u_int32_t to prevent u16 wrap infinite loop"
 contains 'tuple.src.u3.ip != newsrc' "$BCM_FC" "Broadcom Fullcone must skip router-local outbound UDP"
 
-# 5. CAKE skb->dev NULL guard
-contains '} else if (skb->dev) {' "$CAKE_MERGED" "CAKE patch must guard skb->dev before dev_net(skb->dev)"
+# 5. CAKE resolves the network namespace through the attached qdisc.
+contains 'dev_net(qdisc_dev(sch))' "$CAKE_POLICY" "CAKE must derive the network namespace from the qdisc"
 
 # 6. TurboACC boot firewall storm fix
 absent '/etc/init.d/firewall restart' "$TURBOACC" "turboacc must not unconditionally restart firewall at boot"
-contains '[TURBOACC-BOOT]' "$TURBOACC" "turboacc must emit boot diagnostic log"
+contains 'firewall reload failed' "$TURBOACC" "turboacc must emit boot diagnostic log"
 
 # 7. EQOS lock & xtables -w wait (BusyBox 1.33.2 compatible flock -xn, no flock -w!)
 contains 'command iptables -w 10' "$EQOS_INIT" "eqos init must wait on xtables lock"
-contains 'command iptables -w 10' "$EQOS_BIN" "eqos bin must wait on xtables lock"
-contains 'command iptables -w 10' "$LOADBALANCE" "loadbalance must wait on xtables lock"
-contains 'command iptables -w 10' "$DHCP_MARK" "dhcp_mark must wait on xtables lock"
+contains 'command ip6tables -w 10' "$EQOS_BIN" "eqos bin must wait on xtables lock"
+contains 'iptables-restore -w10' "$LOADBALANCE" "loadbalance must wait on xtables lock"
+contains 'iptables-restore -w10' "$DHCP_MARK" "dhcp_mark must wait on xtables lock"
 contains 'EQOS_LOCK="/var/lock/eqos_init.lock"' "$EQOS_INIT" "eqos init must serialize with flock"
 contains 'flock -xn 8' "$EQOS_INIT" "eqos init must use BusyBox-compatible flock -xn loop"
 absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock -w"
@@ -86,7 +89,9 @@ absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock
 # 8. v2ray-geodata Makefile shell escaping fix
 contains '$$(sha256sum geoip.dat' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must escape \$\$ in shell subshell"
 
-# 9. Cross-repo checks (packages + luci) when sibling repos exist
+# 9. Cross-repo checks against the feeds selected for this build.
+[ -f "$MOSDNS_INIT" ] || fail "packages feed missing; set PACKAGES_FEED"
+[ -f "$SSR_INIT" ] || fail "LuCI feed missing; set SSR_FEED"
 if [ -f "$MOSDNS_INIT" ]; then
 	for f in "$MOSDNS_INIT" "$MOSDNS_HOTPLUG" "$MOSDNS_SH"; do
 		sh -n "$f" || fail "syntax error in $f"
@@ -113,12 +118,12 @@ if [ -f "$SSR_INIT" ]; then
 	absent 'flock -w' "$SSR_RULES" "ssr-rules must NOT use unsupported BusyBox flock -w"
 	absent 'iptables-restore -w 10' "$SSR_RULES" "ssr-rules must NOT pass space-separated arg to iptables-restore -w on musl"
 	absent 'iptables-restore -w 10' "$SSR_INIT" "shadowsocksr must NOT pass space-separated arg to iptables-restore -w on musl"
-	contains 'iptables-restore -w -c' "$SSR_RULES" "ssr-rules include must use musl-safe iptables-restore -w -c"
-	contains 'iptables-restore -w -n' "$SSR_RULES" "ssr-rules include must use musl-safe iptables-restore -w -n"
+	contains 'iptables-restore -w10 -n' "$SSR_RULES" "ssr-rules must use musl-safe iptables-restore"
+	contains 'invalidate_ipv4' "$SSR_RULES" "SSR policy activation must refresh affected HNAT IPv4 bindings"
 	contains '1000>&-' "$SSR_INIT" "shadowsocksr must close lock FD 1000 before spawning daemons"
 	contains 'wait_for_wan_and_time' "$SSR_INIT" "shadowsocksr must wait for WAN/time at boot"
 	contains 'boot quick NTP sync' "$SSR_INIT" "shadowsocksr must sync RTC-less clock unconditionally on cold boot"
-	contains 'flush_hnat_foe' "$SSR_INIT" "shadowsocksr must flush HNAT FOE after installing rules"
+	absent 'flush_hnat_foe' "$SSR_INIT" "shadowsocksr must preserve unrelated HNAT entries"
 	contains 'command iptables -w 10' "$SSR_RULES" "ssr-rules must wait on xtables lock"
 	contains '--mark 0x4000/0x4000 -j RETURN' "$SSR_RULES" "ssr-rules must bypass Xray outbound mark 0x4000"
 	absent '--dport 443 -j REJECT' "$SSR_RULES" "ssr-rules must not use invalid REJECT target in mangle table"

@@ -699,6 +699,7 @@ struct mtk_hnat {
 	bool dscp_en;
 	bool macvlan_support;
 	spinlock_t		entry_lock;
+	u32			ipv4_rule_gen;
 };
 
 struct extdev_entry {
@@ -820,6 +821,14 @@ enum FoeIpAct {
 #define hnat_is_enabled1(hnat_priv) (hnat_priv->enable1)
 #define hnat_enabled1(hnat_priv) (hnat_priv->enable1 = 1)
 #define hnat_disabled1(hnat_priv) (hnat_priv->enable1 = 0)
+
+#define HNAT_IPV4_GEN_MASK GENMASK(19, 0)
+
+static inline void hnat_invalidate_bound(struct foe_entry *entry)
+{
+	entry->bfib1.state = INVALID;
+	dma_wmb();
+}
 
 #define entry_hnat_is_bound(e) (e->bfib1.state == BIND)
 #define entry_hnat_state(e) (e->bfib1.state)

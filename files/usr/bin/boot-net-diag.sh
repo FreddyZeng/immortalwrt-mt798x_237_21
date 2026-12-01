@@ -15,6 +15,8 @@ FAIL_LOG="/var/log/boot_net_diag_fail.log"
 PERSIST_FAIL_LOG="/etc/boot_net_diag.fail.log"
 REPORT_FILE="/tmp/net-diag-report.txt"
 
+. /lib/functions/mosdns-health.sh
+
 mkdir -p /var/log 2>/dev/null
 
 uptime_str() {
@@ -32,8 +34,7 @@ collect_snapshot() {
 	local out="${2:-$DIAG_LOG}"
 	local listen_port global_srv host cached_ip
 
-	listen_port="$(uci -q get mosdns.config.listen_port)"
-	[ -n "$listen_port" ] || listen_port="5335"
+	listen_port="$(mosdns_dns_port)"
 	global_srv="$(uci -q get shadowsocksr.@global[0].global_server)"
 
 	{
@@ -151,21 +152,16 @@ persist_tail() {
 }
 
 check_and_self_heal() {
-	local mosdns_en global_srv listen_port wan_ok=0 mosdns_ok=1 ssr_ok=1
+	local mosdns_en global_srv wan_ok=0 mosdns_ok=1 ssr_ok=1
 	mosdns_en="$(uci -q get mosdns.config.enabled)"
-	listen_port="$(uci -q get mosdns.config.listen_port)"
-	[ -n "$listen_port" ] || listen_port="5335"
-	global_srv="$(uci -q get shadowsocksr.@global[0].global_server)"
+	global_srv="$(uci -q get 'shadowsocksr.@global[0].global_server')"
 
 	if ping -c 2 -W 3 119.29.29.29 >/dev/null 2>&1; then
 		wan_ok=1
 	fi
 
-	if [ "$mosdns_en" = "1" ]; then
-		if ! pgrep -x mosdns >/dev/null 2>&1 || \
-		   ! (netstat -unlp 2>/dev/null | grep -q "/mosdns" || netstat -tlnp 2>/dev/null | grep -q "/mosdns"); then
-			mosdns_ok=0
-		fi
+	if [ "$mosdns_en" = "1" ] && ! mosdns_dns_ready; then
+		mosdns_ok=0
 	fi
 
 	if [ -n "$global_srv" ] && [ "$global_srv" != "nil" ] && [ "$wan_ok" -eq 1 ]; then
@@ -182,22 +178,17 @@ check_and_self_heal() {
 	log_to "$DIAG_LOG" "[boot-watch] healthcheck: wan_ok=$wan_ok mosdns_ok=$mosdns_ok ssr_ok=$ssr_ok"
 
 	if [ "$mosdns_ok" -eq 0 ] || [ "$ssr_ok" -eq 0 ]; then
-		log_to "$DIAG_LOG" "[boot-watch] FAILURE DETECTED (mosdns_ok=$mosdns_ok ssr_ok=$ssr_ok) — preserving fail snapshot before auto-heal"
-		: > "$FAIL_LOG"
+		log_to "$DIAG_LOG" "[boot-watch] preserving failure snapshot"
 		cp -f "$DIAG_LOG" "$FAIL_LOG" 2>/dev/null || true
 		collect_snapshot "boot-fail-before-heal" "$FAIL_LOG"
 		persist_tail "$FAIL_LOG" "$PERSIST_FAIL_LOG"
 
 		if [ "$mosdns_ok" -eq 0 ]; then
-			log_to "$DIAG_LOG" "[boot-watch] auto-healing MosDNS..."
-			/etc/init.d/mosdns restart >/dev/null 2>&1
-			sleep 4
+			mosdns_recover || log_to "$DIAG_LOG" "[boot-watch] MosDNS recovery failed"
 		fi
-		if [ "$ssr_ok" -eq 0 ] || [ "$mosdns_ok" -eq 0 ]; then
-			if [ -n "$global_srv" ] && [ "$global_srv" != "nil" ]; then
-				log_to "$DIAG_LOG" "[boot-watch] auto-healing ShadowSocksR Plus+..."
-				/etc/init.d/shadowsocksr restart >/dev/null 2>&1
-			fi
+		if [ "$ssr_ok" -eq 0 ]; then
+			/etc/init.d/shadowsocksr recover watchdog >/dev/null 2>&1 ||
+				log_to "$DIAG_LOG" "[boot-watch] SSR recovery deferred or failed"
 		fi
 		sleep 5
 		collect_snapshot "boot-after-heal" "$DIAG_LOG"
@@ -216,6 +207,7 @@ boot_watch() {
 
 	sleep 45
 	collect_snapshot "boot+90s" "$DIAG_LOG"
+	check_and_self_heal
 	persist_tail "$DIAG_LOG" "$PERSIST_LOG"
 	log_to "$DIAG_LOG" "[boot-watch] complete, persisted snapshot to $PERSIST_LOG"
 }

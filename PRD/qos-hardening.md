@@ -9,7 +9,7 @@
 ## 2. 确定性 DSCP QoS 架构需求
 <!-- CID: C-FQOS01-10 | BID: B-013 | commit: pending | 日期: 2026-05-06 -->
 
-> **核心原则**：QoS 标记通过 iptables FORWARD 链 `DSCP --set-dscp` 完成，HNAT 内核通过 `iph->tos >> 2` 读取 DSCP 确定 QID，不使用 CONNMARK 做 QoS 分类。
+> **核心原则**：QoS 标记通过 iptables FORWARD 链 `DSCP --set-dscp` 完成，HNAT 绑定时读取 IPv4 DSCP 和有效 VIP 身份。合法的 DSCP 0 对应 Q0。QoS 分类独立于多 WAN 的连接标记。
 
 ### 2a. 队列布局（DSCP-to-QID 确定性映射）
 
@@ -24,13 +24,9 @@
 | 34-62| Q34-Q62 | sch3 WRR | 普通 | per-user 下载（确定性哈希槽） |
 | 63   | Q63 | sch3 WRR BE | 最低 | 限速设备下载 |
 
-### 2b. FORWARD 链规则执行顺序（DSCP 最后匹配胜出）
+### 2b. IPv4 FORWARD 分类顺序
 
-1. 全局 fallback: `DSCP 2`（所有 LAN 上传）/ `DSCP 34`（所有 LAN 下载）
-2. eqos chain: per-device 规则（VIP DSCP 0/32、限速 DSCP 31/63、WRR DSCP 2-30/34-62）
-3. 游戏规则: 109.x UDP≤300B → DSCP 1/33
-4. 静态 VIP u32: 192.168.110-119.10-39 → DSCP 0/32
-5. **限速设备末尾覆盖**（`-A FORWARD`）: 明确限速 IP → DSCP 31/63（保证胜过游戏/VIP 规则）
+FORWARD 跳转到 EQOS 专属链。链内依次应用默认队列、普通设备、DHCP、109 小 UDP、静态 VIP、显式 VIP 或限速。显式配置同 IP 时最后一行决定分类。同一设备同时设为 VIP 并填写限速时沿用 VIP 分支。
 
 ### 2c. IPv6 QoS 路径
 
@@ -45,29 +41,28 @@
 - `max_rate = max(所有限速设备的 up)` 取最大值写入 Q31，dl 同理
 - 多设备共享 Q31/Q63，WRR BE 调度确保拥塞时让位给 VIP 和普通 WRR
 
-### 2e. TProxy/SSR Plus 兼容约束
+### 2e. 透明代理与硬件绑定
 
-- bit 15 (`0x8000/0x8000`) 专用于 SSR Plus TProxy fwmark，绝不被 eqos 覆盖
-- 所有 PREROUTING mark/CONNMARK 规则必须携带 `-m mark ! --mark 0x8000/0x8000`
-- 内核双钩子防护：`mtk_hnat_tproxy_protection_v4`（NF_IP_PRI_MANGLE+1）首包 memset FOE + 写 ct->mark|=0x8000；`mtk_hnat_tproxy_connmark_check_v4`（INT_MIN+1）后续包提前 memset，消除 UNBIND 可见窗口
+- EQOS 保留已存在的包标记。SSR Plus 在后端、监听和路由就绪之后才接管 UDP。
+- 内核在 mangle PREROUTING 后检查当前包的 TProxy 标记。在锁内核对 IPv4 五元组和 BIND 状态。
+- 成功应用配置后，按受影响地址和协议刷新旧硬件条目。旧 keepalive 保留已绑定的 HQoS 队列。
 
-### 2f. CAKE SQM 兼容
+### 2f. CAKE SQM
 
-- VIP 流量（110-119.10-39）在 CAKE 中进入 tin 7（最高 tin）
-- 109 游戏 UDP≤300B 进入 tin 6（次高 tin），不与 VIP 争抢 tin 7
-- 所有 VIP/游戏 CAKE tin 逻辑在 `q->tin_cnt > 1` 时才激活，单 tin 模式完全降级
+- `diffserv8` 将 Tin 7 留给静态和显式 IPv4 VIP，109 网段的 UDP IP 包长度不超过 300 字节时进入 Tin 6。
+- NAT 前后的分类使用同一份已发布 IPv4 优先级配置。其他模式保留原生分类。DSCP wash、fwmark 与 RTT 参数继续生效。
 
 ## 3. 多 WAN 兼容需求
-<!-- CID: C-FQOS01-11 | commit: pending | 日期: 2026-05-06 -->
-- `loadbalance` 脚本使用 bash（需 `+bash` 包依赖），使用 bash 数组语法 `array=()` 和 `let`。
-- 路由标记格式 `2"$i"`（20/21/22），`ip rule fwmark 2"$i" table 2"$i"0`（路由表 200/210/220）。
-- 多 WAN 负载均衡使用 `--mode nth --every $PPP_NUM --packet $i` 轮询分配新连接。
-- WAN 接口路由查询使用 `ip route show default dev $var`（精确接口匹配，避免前缀误配）。
-- `loadbalance` 和 `eqos add` 的所有 PREROUTING NEW mark/CONNMARK 规则必须携带 `$TPROXY_MARK_GUARD`。
+<!-- CID: C-FQOS01-11 | BID: B-014 -->
+
+- 接口列表为空时禁用多 WAN 策略。删除接口、替换网关和移除绑定后，收回对应规则和路由。
+- 路由包标记沿用 20/21/22 等值。生效的路由表分别为 200/210/220 等。连接标记绑定到对应的路由身份。
+- EQOS 在规则提交前准备对应的策略路由，支持以设备为出口的点对点默认路由。
+- DHCP 租约与服务启停共享规则写入锁。lease 的新增、更新和删除均从当前租约文件重新计算。
 
 ## 4. 宽基线回归需求
 <!-- CID: C-FQOS01-07 | BID: B-010 | commit: pending | 日期: 2026-05-03 -->
-- IPv6 `eqos` 链只由 `/usr/sbin/eqos` 管理（无 eqos_apply 链）；init.d 不得二次 flush 或追加 FORWARD jump。
+- IPv6 的 EQOS 跳转与逐设备规则由同一服务事务管理。DHCP 仅更新专属子链。
 - Software tc 模式不得写入旧 `MARK 0x99` 规则；旧 MARK 只能被清理，不能作为新规则安装。
 - LuCI 包安装树不得携带旧版 `eqos_origin` 运行脚本。
 

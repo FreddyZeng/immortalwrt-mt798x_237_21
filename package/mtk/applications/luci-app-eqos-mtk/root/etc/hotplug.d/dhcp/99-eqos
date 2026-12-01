@@ -1,0 +1,5 @@
+#!/bin/sh
+
+case "$ACTION" in
+	add|update|remove) /etc/init.d/eqos dhcp_reconcile ;;
+esac

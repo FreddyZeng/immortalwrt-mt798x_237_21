@@ -16,6 +16,8 @@
 #include <linux/dma-mapping.h>
 #include <linux/netdevice.h>
 #include <linux/iopoll.h>
+#include <linux/inet.h>
+#include <linux/uaccess.h>
 
 #include "hnat.h"
 #include "nf_hnat_mtk.h"
@@ -2411,6 +2413,119 @@ static const struct debugfs_reg32 hnat_regs[] = {
 	dump_register(CAH_RDATA),
 };
 
+static ssize_t hnat_invalidate_ipv4_write(struct file *file,
+					  const char __user *buf, size_t count,
+					  loff_t *ppos)
+{
+	struct mtk_hnat *h = file->private_data;
+	struct hnat_ipv4_prefix {
+		u32 addr;
+		u32 mask;
+	} *prefixes;
+	struct foe_entry *entry;
+	char *input, *cursor, *token;
+	unsigned int n = 0, ppe, index, i, evicted = 0;
+	int udp;
+	ssize_t ret = -EINVAL;
+
+	if (!count || count >= PAGE_SIZE || *ppos)
+		return -EINVAL;
+	input = memdup_user_nul(buf, count);
+	if (IS_ERR(input))
+		return PTR_ERR(input);
+	prefixes = kcalloc(256, sizeof(*prefixes), GFP_KERNEL);
+	if (!prefixes) {
+		kfree(input);
+		return -ENOMEM;
+	}
+
+	cursor = strim(input);
+	token = strsep(&cursor, " \t");
+	if (!strcmp(token, "udp"))
+		udp = 1;
+	else if (!strcmp(token, "tcp"))
+		udp = 0;
+	else if (!strcmp(token, "all"))
+		udp = -1;
+	else
+		goto out;
+
+	while ((token = strsep(&cursor, " \t\n")) != NULL) {
+		const char *end;
+		__be32 addr;
+		unsigned int length;
+		char *prefix;
+
+		if (!*token)
+			continue;
+		prefix = strchr(token, '/');
+		if (!prefix || n == 256)
+			goto out;
+		*prefix++ = '\0';
+		if (kstrtouint(prefix, 10, &length) || !length || length > 32 ||
+		    !in4_pton(token, -1, (u8 *)&addr, '\0', &end) || *end)
+			goto out;
+		prefixes[n].mask = ~0U << (32 - length);
+		prefixes[n].addr = ntohl(addr) & prefixes[n].mask;
+		n++;
+	}
+	if (!n)
+		goto out;
+
+	spin_lock_bh(&h->entry_lock);
+	WRITE_ONCE(h->ipv4_rule_gen, (h->ipv4_rule_gen + 1) & HNAT_IPV4_GEN_MASK);
+	spin_unlock_bh(&h->entry_lock);
+
+	for (ppe = 0; ppe < CFG_PPE_NUM; ppe++) {
+		if (!h->foe_table_cpu[ppe])
+			continue;
+		for (index = 0; index < h->foe_etry_num; index++) {
+			spin_lock_bh(&h->entry_lock);
+			entry = h->foe_table_cpu[ppe] + index;
+			if (entry_hnat_is_bound(entry) && IS_IPV4_GRP(entry) &&
+			    (udp < 0 || udp == entry->bfib1.udp)) {
+				for (i = 0; i < n; i++) {
+					const u32 mask = prefixes[i].mask;
+					const u32 addr = prefixes[i].addr;
+
+					if ((entry->ipv4_hnapt.sip & mask) != addr &&
+					    (entry->ipv4_hnapt.dip & mask) != addr &&
+					    (entry->ipv4_hnapt.new_sip & mask) != addr &&
+					    (entry->ipv4_hnapt.new_dip & mask) != addr)
+						continue;
+					hnat_invalidate_bound(entry);
+					evicted++;
+					break;
+				}
+			}
+			spin_unlock_bh(&h->entry_lock);
+
+			if (!(index & 255))
+				cond_resched();
+		}
+	}
+	if (evicted) {
+		spin_lock_bh(&h->entry_lock);
+		hnat_cache_ebl(1);
+		spin_unlock_bh(&h->entry_lock);
+	}
+	dev_dbg(h->dev, "IPv4 policy refresh: udp=%d prefixes=%u invalidated=%u\n",
+		udp, n, evicted);
+	*ppos += count;
+	ret = count;
+out:
+	kfree(prefixes);
+	kfree(input);
+	return ret;
+}
+
+static const struct file_operations hnat_invalidate_ipv4_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = hnat_invalidate_ipv4_write,
+	.llseek = no_llseek,
+};
+
 int hnat_init_debugfs(struct mtk_hnat *h)
 {
 	int ret = 0;
@@ -2448,6 +2563,8 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 		}
 	}
 
+	debugfs_create_file("invalidate_ipv4", 0200, root, h,
+			    &hnat_invalidate_ipv4_fops);
 	debugfs_create_file("all_entry", S_IRUGO, root, h, &hnat_debug_fops);
 	debugfs_create_file("external_interface", S_IRUGO, root, h,
 			    &hnat_ext_fops);

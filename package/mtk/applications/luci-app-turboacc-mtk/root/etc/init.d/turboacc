@@ -5,7 +5,33 @@
 START=90
 STOP=10
 
-start() {
+nat_modes() {
+	awk '
+		{ sub(/^iptables -t nat /, "") }
+		$1 == "-A" && $2 ~ /^zone_.*_(pre|post)routing$/ {
+			target=""; mode=""
+			for (i=3; i<NF; i++) {
+				if ($i == "-j") target=$(i+1)
+				if ($i == "--mode") mode=$(i+1)
+			}
+			if (target == "FULLCONENAT" || target == "MASQUERADE")
+				print $2, target, mode
+		}
+	' | sort
+}
+
+firewall_nat_applied() {
+	local expected actual
+	expected="$(fw3 -q -4 print)" || return 1
+	actual="$(iptables-save -t nat)" || return 1
+	[ "$(printf '%s\n' "$expected" | nat_modes)" = "$(printf '%s\n' "$actual" | nat_modes)" ]
+}
+
+start() (
+	mkdir -p /var/lock /var/run
+	exec 9>/var/lock/turboacc_apply.lock
+	flock -x 9 || return 1
+
 	config_load "turboacc"
 
 	local fastpath
@@ -64,28 +90,29 @@ start() {
 		;;
 	esac
 
-	local fullcone cur_fullcone fw_changed=0
+	local fullcone cur_fullcone pending="/var/run/turboacc-firewall.pending"
 	config_get "fullcone" "config" "fullcone" "0"
 	cur_fullcone="$(uci -q get "firewall.@defaults[0].fullcone")"
 	if [ "$cur_fullcone" != "$fullcone" ]; then
-		uci -q set "firewall.@defaults[0].fullcone"="$fullcone"
-		uci -q commit "firewall"
-		fw_changed=1
+		: > "$pending" || return 1
+		uci -q set "firewall.@defaults[0].fullcone"="$fullcone" || return 1
 	fi
 
 	local tcpcca
 	config_get "tcpcca" "config" "tcpcca" "cubic"
 	sysctl -w net.ipv4.tcp_congestion_control="$tcpcca" >"/dev/null"
 
-	local up
-	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "0")
-	mkdir -p /var/log 2>/dev/null
-	if [ "$fw_changed" -eq 1 ]; then
-		echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][turboacc] fastpath=${fastpath:-none} fullcone=${cur_fullcone:-unset}->${fullcone} tcpcca=${tcpcca} -> reloading firewall" >> /var/log/boot_net_diag.log 2>/dev/null
-		logger -t turboacc "[TURBOACC-BOOT] fastpath=${fastpath:-none} fullcone=${cur_fullcone:-unset}->${fullcone} tcpcca=${tcpcca}, reload firewall" 2>/dev/null || true
-		/etc/init.d/firewall reload >"/dev/null" 2>&1
+	if [ -f "$pending" ]; then
+		uci -q commit "firewall" || return 1
+		# fw3 can return success even when the NAT table commit fails.
+		if /etc/init.d/firewall reload >/dev/null 2>&1 && firewall_nat_applied; then
+			rm -f "$pending"
+			logger -t turboacc "firewall applied (fullcone=$fullcone)"
+		else
+			logger -t turboacc "firewall reload failed or NAT rules differ (fullcone=$fullcone), apply pending"
+			return 1
+		fi
 	else
-		echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][turboacc] fastpath=${fastpath:-none} fullcone=${fullcone}(unchanged) tcpcca=${tcpcca} -> skip redundant firewall restart" >> /var/log/boot_net_diag.log 2>/dev/null
-		logger -t turboacc "[TURBOACC-BOOT] fastpath=${fastpath:-none} fullcone=${fullcone}(unchanged) tcpcca=${tcpcca}, skip redundant firewall restart" 2>/dev/null || true
+		logger -t turboacc "firewall unchanged (fullcone=$fullcone)"
 	fi
-}
+)

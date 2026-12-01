@@ -22,6 +22,8 @@
 #include <net/ipv6.h>
 #include <net/ip6_route.h>
 #include <net/ip.h>
+#include <net/dsfield.h>
+#include <net/mtk_eqos.h>
 #include <net/tcp.h>
 #include <net/udp.h>
 #include <net/netfilter/nf_conntrack.h>
@@ -1085,6 +1087,27 @@ drop:
  */
 
 
+/* Stamp routed packets before mangle/FIB. The binding paths verify the
+ * stamp while holding entry_lock so queued packets cannot publish old policy.
+ */
+static void hnat_stamp_ipv4_policy(struct sk_buff *skb)
+{
+#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+	if (IS_SPACE_AVAILABLE_HEAD(skb))
+		skb_hnat_info(skb)->ipv4_rule_gen = READ_ONCE(hnat_priv->ipv4_rule_gen);
+#endif
+}
+
+static bool hnat_ipv4_policy_current(const struct sk_buff *skb,
+				    const struct foe_entry *entry)
+{
+#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+	if (IS_IPV4_GRP(entry))
+		return skb_hnat_info(skb)->ipv4_rule_gen == hnat_priv->ipv4_rule_gen;
+#endif
+	return true;
+}
+
 static unsigned int
 mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
 			     const struct nf_hook_state *state)
@@ -1110,6 +1133,7 @@ mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
+	hnat_stamp_ipv4_policy(skb);
 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
 
 	if (skb_hnat_iface(skb) == FOE_MAGIC_GE_VIRTUAL
@@ -1182,6 +1206,7 @@ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
 	}
  
 
+	hnat_stamp_ipv4_policy(skb);
 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
 
 	pre_routing_print(skb, state->in, state->out, __func__);
@@ -1871,8 +1896,13 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 		qid = port_id & MTK_QDMA_TX_MASK;
 	else
 		qid = 0;
-	if ((IS_HQOS_MODE) && (dscp!=0) &&(hnat_priv->dscp_en))
-		qid = (dscp>>2)& (MTK_QDMA_TX_MASK);
+	if (IS_HQOS_MODE && hnat_priv->dscp_en) {
+		if (dscp >> 2)
+			qid = (dscp >> 2) & MTK_QDMA_TX_MASK;
+		else if (IS_IPV4_GRP(foe) &&
+			 mtk_eqos_ipv4_class(htonl(entry.ipv4_hnapt.sip)) == MTK_EQOS_VIP)
+			qid = 0;
+	}
 		
 	if (IS_IPV4_GRP(foe)) {
 		entry.ipv4_hnapt.iblk2.dp = gmac;
@@ -2132,10 +2162,10 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
 	spin_lock(&hnat_priv->entry_lock);
 	
-	if (entry_hnat_is_bound(entry))
-		{spin_unlock(&hnat_priv->entry_lock);
+	if (entry_hnat_is_bound(entry) || !hnat_ipv4_policy_current(skb, entry)) {
+		spin_unlock(&hnat_priv->entry_lock);
 		return NF_ACCEPT;
-		}
+	}
 
 	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
 		{spin_unlock(&hnat_priv->entry_lock);
@@ -2392,144 +2422,91 @@ static unsigned int mtk_hnat_accel_type(struct sk_buff *skb)
 	return 1;
 }
 
-static u32 hnat_hqos_ipv4_qid(struct foe_entry *entry)
+static bool hnat_ipv4_tuple_matches(const struct foe_entry *entry,
+				    const struct nf_conntrack_tuple *tuple)
 {
-#if defined(CONFIG_MEDIATEK_NETSYS_V2)
-	return entry->ipv4_hnapt.iblk2.qid & MTK_QDMA_TX_MASK;
-#else
-	if (hnat_priv->data->version == MTK_HNAT_V1)
-		return entry->ipv4_hnapt.iblk2.qid & 0xf;
-
-	return (entry->ipv4_hnapt.iblk2.qid & 0xf) |
-	       ((entry->ipv4_hnapt.iblk2.port_mg & 0x3) << 4);
-#endif
+	return IS_IPV4_HNAPT(entry) &&
+	       tuple->src.l3num == NFPROTO_IPV4 &&
+	       (tuple->dst.protonum == IPPROTO_UDP ||
+		tuple->dst.protonum == IPPROTO_TCP) &&
+	       entry->bfib1.udp == (tuple->dst.protonum == IPPROTO_UDP) &&
+	       entry->ipv4_hnapt.sip == ntohl(tuple->src.u3.ip) &&
+	       entry->ipv4_hnapt.dip == ntohl(tuple->dst.u3.ip) &&
+	       entry->ipv4_hnapt.sport == ntohs(tuple->src.u.all) &&
+	       entry->ipv4_hnapt.dport == ntohs(tuple->dst.u.all);
 }
 
-static bool hnat_hqos_ipv4_queue_matches(struct sk_buff *skb,
-					 struct foe_entry *entry,
-					 const struct iphdr *iph)
+static bool hnat_keepalive_matches(const struct sk_buff *skb,
+				   const struct foe_entry *entry)
 {
-	u32 entry_qid = hnat_hqos_ipv4_qid(entry);
-	u32 skb_qid;
+	enum ip_conntrack_info ctinfo;
+	struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
+	const struct nf_conntrack_tuple *tuple, *other;
 
-	/*
-	 * In the KEEPALIVE_DUP_OLD_HDR path the skb has gone through iptables
-	 * mangle FORWARD, so the DSCP rules have rewritten iph->tos to our
-	 * internal QoS value (e.g. DSCP=5 → tos=0x14 for Q5 WRR).  For most
-	 * flows the comparison (iph->tos >> 2) == entry_qid is correct.
-	 *
-	 * Exception: VIP Q0 uses DSCP=0 → tos=0 after FORWARD.  The original
-	 * fallback "skb_qid = skb->mark & mask" works when skb->mark=0, but
-	 * CONNMARK --restore-mark in PREROUTING could restore a non-zero
-	 * ct->mark into skb->mark, causing a spurious mismatch for Q0 entries.
-	 *
-	 * Fast-return true when tos==0: entry_qid must also be 0 (DSCP=0 only
-	 * maps to Q0), so the result is always "match" — no false invalidation.
-	 */
-	if (!iph->tos) {
-		pr_debug("[HNAT-QM] tos=0 VIP-Q0 fast-match: entry_qid=%u foe_idx=%u\n",
-			 entry_qid, skb_hnat_entry(skb));
-		return true;
+	if (!ct)
+		return false;
+
+	tuple = nf_ct_tuple(ct, CTINFO2DIR(ctinfo));
+	if (hnat_ipv4_tuple_matches(entry, tuple)) {
+		other = nf_ct_tuple(ct, !CTINFO2DIR(ctinfo));
+		return entry->ipv4_hnapt.new_sip == ntohl(other->dst.u3.ip) &&
+		       entry->ipv4_hnapt.new_dip == ntohl(other->src.u3.ip) &&
+		       entry->ipv4_hnapt.new_sport == ntohs(other->dst.u.all) &&
+		       entry->ipv4_hnapt.new_dport == ntohs(other->src.u.all);
 	}
 
-	skb_qid = (iph->tos >> 2) & MTK_QDMA_TX_MASK;
-	pr_debug("[HNAT-QM] tos=0x%02x skb_qid=%u entry_qid=%u %s foe_idx=%u\n",
-		 iph->tos, skb_qid, entry_qid,
-		 (entry_qid == skb_qid) ? "MATCH" : "MISMATCH-evict",
-		 skb_hnat_entry(skb));
-	return entry_qid == skb_qid;
+	if (!IS_IPV6_5T_ROUTE(entry) || tuple->src.l3num != NFPROTO_IPV6 ||
+	    (tuple->dst.protonum != IPPROTO_UDP &&
+	     tuple->dst.protonum != IPPROTO_TCP) ||
+	    entry->bfib1.udp != (tuple->dst.protonum == IPPROTO_UDP) ||
+	    entry->ipv6_5t_route.sport != ntohs(tuple->src.u.all) ||
+	    entry->ipv6_5t_route.dport != ntohs(tuple->dst.u.all))
+		return false;
+
+	return entry->ipv6_5t_route.ipv6_sip0 == ntohl(tuple->src.u3.ip6[0]) &&
+	       entry->ipv6_5t_route.ipv6_sip1 == ntohl(tuple->src.u3.ip6[1]) &&
+	       entry->ipv6_5t_route.ipv6_sip2 == ntohl(tuple->src.u3.ip6[2]) &&
+	       entry->ipv6_5t_route.ipv6_sip3 == ntohl(tuple->src.u3.ip6[3]) &&
+	       entry->ipv6_5t_route.ipv6_dip0 == ntohl(tuple->dst.u3.ip6[0]) &&
+	       entry->ipv6_5t_route.ipv6_dip1 == ntohl(tuple->dst.u3.ip6[1]) &&
+	       entry->ipv6_5t_route.ipv6_dip2 == ntohl(tuple->dst.u3.ip6[2]) &&
+	       entry->ipv6_5t_route.ipv6_dip3 == ntohl(tuple->dst.u3.ip6[3]);
 }
 
-static void mtk_hnat_dscp_update(struct sk_buff *skb, struct foe_entry *entry)
+/* Hardware keepalives can carry old headers with no current classification.
+ * EQOS refreshes relevant bindings at policy commit, outside the packet path.
+ */
+static bool mtk_hnat_keepalive(struct sk_buff *skb, struct foe_entry *entry)
 {
-	struct iphdr *iph;
-	struct ethhdr *eth;
-	struct ipv6hdr *ip6h;
-	bool flag = false;
+	bool bound;
+	u8 dscp;
 
-	eth = eth_hdr(skb);
-	switch (ntohs(eth->h_proto)) {
-	case ETH_P_IP:
-		iph = ip_hdr(skb);
-		if (IS_IPV4_GRP(entry)) {
-			if (IS_HQOS_MODE && hnat_priv->dscp_en) {
-				/* Stable QID comparison for both TCP and UDP.
-				 * SSR Plus tproxy-intercepted UDP is protected by the
-				 * connmark double-lock (mtk_hnat_tproxy_connmark_check_v4
-				 * at INT_MIN+1 and mtk_hnat_tproxy_protection_v4 at
-				 * NF_IP_PRI_MANGLE+1), which fires after xt_TPROXY sets
-				 * skb->mark=0x8000, zeroing the FOE entry for those flows
-				 * so HNAT never stably binds them.  Non-SSR UDP flows
-				 * (gaming, DNS, etc.) reach BIND normally and are
-				 * hardware-accelerated with correct QID assignment.
-				 */
-				if (!hnat_hqos_ipv4_queue_matches(skb, entry, iph)) {
-					pr_debug("[HNAT-DSCP-V4] QID mismatch→evict foe_idx=%u tos=0x%02x\n",
-						 skb_hnat_entry(skb), iph->tos);
-					flag = true;
-				}
-			} else if (entry->ipv4_hnapt.iblk2.dscp != iph->tos) {
-				pr_debug("[HNAT-DSCP-V4] DSCP mismatch→evict foe_idx=%u entry_dscp=0x%02x iph_tos=0x%02x\n",
-					 skb_hnat_entry(skb),
-					 entry->ipv4_hnapt.iblk2.dscp, iph->tos);
-				flag = true;
-			}
-		}
-		break;
-	case ETH_P_IPV6:
-		ip6h = ipv6_hdr(skb);
-		if (IS_IPV6_3T_ROUTE(entry) || IS_IPV6_5T_ROUTE(entry)) {
-			if (IS_HQOS_MODE && hnat_priv->dscp_en) {
-				/* In HQOS mode, the dscp field stores QID encoding.
-				 * Compare QID derived from IPv6 traffic class against
-				 * the entry's stored QID, mirroring the IPv4 path.
-				 * Without this, every IPv6 keepalive would evict the
-				 * FOE entry, preventing hardware acceleration (BUG-9).
-				 */
-				u8 ip6_tc = (ip6h->priority << 4 |
-					     (ip6h->flow_lbl[0] >> 4));
-				u32 skb_qid_v6 = (ip6_tc >> 2) & MTK_QDMA_TX_MASK;
-				u32 entry_qid_v6;
-#if defined(CONFIG_MEDIATEK_NETSYS_V2)
-				entry_qid_v6 = entry->ipv6_5t_route.iblk2.qid &
-					       MTK_QDMA_TX_MASK;
-#else
-				if (hnat_priv->data->version == MTK_HNAT_V1)
-					entry_qid_v6 = entry->ipv6_5t_route.iblk2.qid & 0xf;
-				else
-					entry_qid_v6 = (entry->ipv6_5t_route.iblk2.qid & 0xf) |
-						       ((entry->ipv6_5t_route.iblk2.port_mg & 0x3) << 4);
-#endif
-				if (!ip6_tc) {
-					/* tos=0 → Q0 fast-match (same logic as IPv4 BUG-10) */
-					pr_debug("[HNAT-QM-V6] tc=0 fast-match: entry_qid=%u foe_idx=%u\n",
-						 entry_qid_v6, skb_hnat_entry(skb));
-				} else if (entry_qid_v6 != skb_qid_v6) {
-					pr_debug("[HNAT-DSCP-V6] QID mismatch→evict foe_idx=%u tc=0x%02x skb_qid=%u entry_qid=%u\n",
-						 skb_hnat_entry(skb), ip6_tc,
-						 skb_qid_v6, entry_qid_v6);
-					flag = true;
-				}
-			} else if (entry->ipv6_5t_route.iblk2.dscp !=
-				   (ip6h->priority << 4 | (ip6h->flow_lbl[0] >> 4))) {
-				pr_debug("[HNAT-DSCP-V6] DSCP mismatch→evict foe_idx=%u entry_dscp=0x%02x ip6_dscp=0x%02x\n",
-					 skb_hnat_entry(skb),
-					 entry->ipv6_5t_route.iblk2.dscp,
-					 (ip6h->priority << 4 | (ip6h->flow_lbl[0] >> 4)));
-				flag = true;
-			}
-		}
-		break;
-	default:
-		return;
-	}
+	spin_lock(&hnat_priv->entry_lock);
+	bound = entry_hnat_is_bound(entry);
+	if (!bound || !hnat_keepalive_matches(skb, entry))
+		goto unlock;
 
-	if (flag) {
-		if (debug_level >= 2)
-			pr_info("Delete entry idx=%d.\n", skb_hnat_entry(skb));
-		memset(entry, 0, sizeof(struct foe_entry));
-		hnat_cache_ebl(1);
+	if (!IS_HQOS_MODE || !hnat_priv->dscp_en) {
+		if (IS_IPV4_HNAPT(entry))
+			dscp = ipv4_get_dsfield(ip_hdr(skb));
+		else
+			dscp = ipv6_get_dsfield(ipv6_hdr(skb));
+
+		if (dscp != (IS_IPV4_HNAPT(entry) ?
+			     entry->ipv4_hnapt.iblk2.dscp :
+			     entry->ipv6_5t_route.iblk2.dscp)) {
+			hnat_invalidate_bound(entry);
+			hnat_cache_ebl(1);
+			bound = false;
+			goto unlock;
+		}
 	}
+	if (hnat_priv->data->version == MTK_HNAT_V3 &&
+	    hnat_priv->data->mcast && entry->bfib1.sta == 1)
+		entry->ipv4_hnapt.m_timestamp = foe_timestamp(hnat_priv);
+unlock:
+	spin_unlock(&hnat_priv->entry_lock);
+	return bound;
 }
 
 static unsigned int mtk_hnat_nf_post_routing(
@@ -2595,22 +2572,15 @@ static unsigned int mtk_hnat_nf_post_routing(
 		if (fn && fn(skb, arp_dev, &hw_path))
 			break;
 		spin_lock(&hnat_priv->entry_lock);
-		skb_to_hnat_info(skb, out, entry, &hw_path);
+		if (hnat_ipv4_policy_current(skb, entry))
+			skb_to_hnat_info(skb, out, entry, &hw_path);
 		spin_unlock(&hnat_priv->entry_lock);
 		break;
 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
 		if (fn && !mtk_hnat_accel_type(skb))
 			break;
 
-		/* update dscp for qos */
-		mtk_hnat_dscp_update(skb, entry);
-
-		/* update mcast timestamp*/
-		if (hnat_priv->data->version == MTK_HNAT_V3 &&
-		    hnat_priv->data->mcast && entry->bfib1.sta == 1)
-			entry->ipv4_hnapt.m_timestamp = foe_timestamp(hnat_priv);
-
-		if (entry_hnat_is_bound(entry)) {
+		if (mtk_hnat_keepalive(skb, entry)) {
 			memset(skb_hnat_info(skb), 0, FOE_INFO_LEN);
 
 			return -1;
@@ -2863,204 +2833,48 @@ static unsigned int mtk_hnat_br_nf_forward(void *priv,
 	return NF_ACCEPT;
 }
 
-/* mtk_hnat_tproxy_protection_v4 - fired at NF_IP_PRI_MANGLE+1 (-149),
- * AFTER iptables mangle PREROUTING (-150) where xt_TPROXY sets
- * skb->mark |= 0x8000 (SSR Plus tproxy-mark 0x8000/0x8000).
- *
- * Mark bit 15 (0x8000) is chosen to avoid collisions with:
- *   - eqos QoS marks  : 2-31     (bits 0-4)
- *   - DSCP/QID range  : 0-63     (bits 0-5)
- *   - mwan3 interface : 1-255    (bits 0-7)
- *
- * Goal: prevent HNAT from stably binding UDP flows that SSR's tproxy
- * has intercepted, so hardware offload never bypasses tproxy.
- * Non-SSR UDP flows (mark & 0x8000 == 0) are fully hardware-accelerated.
- */
+/* Run immediately after mangle PREROUTING applies the TPROXY mark. */
 static unsigned int mtk_hnat_tproxy_protection_v4(
-	void *priv, struct sk_buff *skb,
-	const struct nf_hook_state *state)
+	void *priv, struct sk_buff *skb, const struct nf_hook_state *state)
 {
+	struct nf_conntrack_tuple tuple = {};
+	struct tcpudphdr ports;
+	const struct tcpudphdr *l4;
 	struct foe_entry *entry;
-	struct iphdr *iph;
+	const struct iphdr *iph;
 
-	/* Only act on packets with valid HNAT headroom and magic tag */
-	if (!IS_SPACE_AVAILABLE_HEAD(skb) ||
-	    !is_magic_tag_valid(skb) || !skb_hnat_is_hashed(skb)) {
-		pr_debug("[HNAT-TPX-1] skip: headroom=%d magic_valid=%d hashed=%d\n",
-			 IS_SPACE_AVAILABLE_HEAD(skb),
-			 IS_SPACE_AVAILABLE_HEAD(skb) ? is_magic_tag_valid(skb) : 0,
-			 IS_SPACE_AVAILABLE_HEAD(skb) ? skb_hnat_is_hashed(skb) : 0);
+	if (!(skb->mark & 0x8000) || !IS_SPACE_AVAILABLE_HEAD(skb) ||
+	    !is_magic_tag_valid(skb) || !skb_hnat_is_hashed(skb) ||
+	    skb_hnat_ppe(skb) >= CFG_PPE_NUM)
 		return NF_ACCEPT;
-	}
 
-	/* Protect both TCP and UDP tproxy flows.
-	 *
-	 * Original code only guarded UDP. TCP TPROXY flows (e.g. VMESS+WS+TLS
-	 * intercepted via xt_TPROXY) carry the same mark bit 15 (0x8000) and
-	 * are equally at risk of HNAT binding their FOE entry, which would
-	 * cause hardware to bypass Xray and deliver raw encrypted tunnel data
-	 * directly to LAN clients.  Extend the guard to all IP protocols that
-	 * carry mark bit 15; non-TCP/UDP protocols will naturally never be
-	 * tproxy-marked so there is no false-positive risk.
-	 */
-	iph = ip_hdr(skb);
-	if (iph->protocol != IPPROTO_UDP && iph->protocol != IPPROTO_TCP) {
-		pr_debug("[HNAT-TPX-2] skip: proto=%u (not TCP/UDP)\n",
-			 iph->protocol);
-		return NF_ACCEPT;
-	}
-
-	/* Non-first IP fragments carry no L4 header, so iptables TPROXY cannot
-	 * match them and will never set mark bit 15.  Skip early so that the
-	 * skb_header_pointer() call for port comparison below is always
-	 * reachable with a valid L4 header, making the !pptr path unreachable
-	 * (B-017 final: eliminates the conservative-evict fragment edge-case).
-	 */
-	if (unlikely(iph->frag_off & htons(IP_OFFSET))) {
-		pr_debug("[HNAT-TPX-2b] skip: non-first fragment (frag_off=0x%x, no L4 ports)\n",
-			 ntohs(iph->frag_off) & IP_OFFSET);
-		return NF_ACCEPT;
-	}
-
-	if (!(skb->mark & 0x8000)) {
-		pr_debug("[HNAT-TPX-3] skip: mark=0x%x (bit15 not set, not tproxy)\n",
-			 skb->mark);
-		return NF_ACCEPT;
-	}
-
-	/* Prevent HNAT POSTROUTING from ever binding any TPROXY-marked packet */
 	skb_hnat_alg(skb) = 1;
-
-	/* Bounds guard: validate PPE index and FOE slot index before dereferencing */
-	if (unlikely(skb_hnat_ppe(skb) >= CFG_PPE_NUM ||
-		     skb_hnat_entry(skb) >= hnat_priv->foe_etry_num)) {
-		pr_debug("[HNAT-TPX-3b] skip: out-of-bounds ppe=%u entry=%u\n",
-			 skb_hnat_ppe(skb), skb_hnat_entry(skb));
+	iph = ip_hdr(skb);
+	if (iph->frag_off & htons(IP_OFFSET))
 		return NF_ACCEPT;
-	}
+	l4 = skb_header_pointer(skb, skb_network_offset(skb) + iph->ihl * 4,
+				sizeof(ports), &ports);
+	if (!l4)
+		return NF_ACCEPT;
 
-	/* Zero the FOE entry ONLY when this entry belongs to the current TPROXY
-	 * 5-tuple.  Three-tier guard (B-017 complete fix + locking & proto check):
-	 *
-	 * Tier 1 — State guard (UNBIND/INVALID → skip):
-	 *   TPROXY flows go LOCAL_IN, HNAT never BINDs them via POSTROUTING.
-	 *   Their FOE slot is always UNBIND.  Touching an UNBIND slot is
-	 *   unnecessary and can reset a colliding direct-connect connection's
-	 *   packet counter, preventing it from ever reaching BIND.
-	 *
-	 * Tier 2 — Ownership guard (BIND but different 5-tuple → skip):
-	 *   FOE slots are shared by hash.  Compare L4 proto (bfib1.udp),
-	 *   SIP/DIP, and sport/dport under entry_lock to avoid tearing or
-	 *   false eviction of an innocent direct-connect flow.
-	 *
-	 * Tier 3 — Cache flush guard (only on actual BIND eviction):
-	 *   hnat_cache_ebl(1) is expensive; call it after releasing entry_lock
-	 *   and only when we truly zeroed a matching BIND entry.
-	 */
+	tuple.src.l3num = NFPROTO_IPV4;
+	tuple.src.u3.ip = iph->saddr;
+	tuple.src.u.all = l4->src;
+	tuple.dst.u3.ip = iph->daddr;
+	tuple.dst.u.all = l4->dst;
+	tuple.dst.protonum = iph->protocol;
 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
-	{
-		bool evicted = false;
-		u8 foe_state;
 
-		spin_lock_bh(&hnat_priv->entry_lock);
-		foe_state = entry_hnat_state(entry);
-		pr_debug("[HNAT-TPX-4-B017] TPROXY hit: src=%pI4 dst=%pI4 proto=%u foe_idx=%u state=%u mark=0x%x\n",
-			 &iph->saddr, &iph->daddr, iph->protocol,
-			 skb_hnat_entry(skb), foe_state, skb->mark);
-
-		/* Tier 1: UNBIND/INVALID — no ASIC state, nothing to evict */
-		if (foe_state != BIND) {
-			pr_debug("[HNAT-TPX-5-B017] UNBIND/INVALID: skip (no ASIC state)\n");
-			goto unlock_done;
-		}
-
-		/* Tier 2: BIND ownership — full IPv4 5-tuple comparison
-		 * (L4 protocol + SIP + DIP + sport + dport). */
-		if (!IS_IPV4_GRP(entry)) {
-			pr_debug("[HNAT-TPX-5-B017] BIND non-IPv4 entry: skip\n");
-			goto unlock_done;
-		}
-		if (entry->bfib1.udp != (iph->protocol == IPPROTO_UDP)) {
-			pr_debug("[HNAT-TPX-5-B017] BIND proto collision: entry_udp=%u pkt_proto=%u skip\n",
-				 entry->bfib1.udp, iph->protocol);
-			goto unlock_done;
-		}
-		{
-			struct tcpudphdr _ports;
-			const struct tcpudphdr *pptr;
-			u32 pkt_sip = ntohl(iph->saddr);
-			u32 pkt_dip = ntohl(iph->daddr);
-
-			if (entry->ipv4_hnapt.sip != pkt_sip ||
-			    entry->ipv4_hnapt.dip != pkt_dip) {
-				pr_debug("[HNAT-TPX-5-B017] BIND IP collision: entry=%pI4h->%pI4h pkt=%pI4->%pI4 skip\n",
-					 &entry->ipv4_hnapt.sip,
-					 &entry->ipv4_hnapt.dip,
-					 &iph->saddr, &iph->daddr);
-				goto unlock_done;
-			}
-
-			/* IPs match — also compare L4 ports for 5-tuple HNAPT entries
-			 * (3-tuple IPV4_HNAT entries have no sport/dport fields). */
-			if (IS_IPV4_HNAPT(entry)) {
-				pptr = skb_header_pointer(skb, iph->ihl * 4,
-							  sizeof(_ports), &_ports);
-				if (unlikely(!pptr)) {
-					WARN_ONCE(1, "hnat: tproxy_protection: BIND IP match but L4 unavailable (malformed skb?), skip eviction\n");
-					pr_debug("[HNAT-TPX-5-B017] BIND IP match, L4 unavail (unreachable): skip\n");
-					goto unlock_done;
-				} else {
-					u16 pkt_sport = ntohs(pptr->src);
-					u16 pkt_dport = ntohs(pptr->dst);
-
-					if (entry->ipv4_hnapt.sport != pkt_sport ||
-					    entry->ipv4_hnapt.dport != pkt_dport) {
-						pr_debug("[HNAT-TPX-5-B017] BIND port collision: entry=%u->%u pkt=%u->%u skip\n",
-							 entry->ipv4_hnapt.sport,
-							 entry->ipv4_hnapt.dport,
-							 pkt_sport, pkt_dport);
-						goto unlock_done;
-					}
-				}
-			}
-		}
-
-		/* Tier 3: Full 5-tuple matched — evict BIND entry */
-		memset(entry, 0, sizeof(struct foe_entry));
-		evicted = true;
-
-unlock_done:
-		spin_unlock_bh(&hnat_priv->entry_lock);
-		if (evicted) {
-			hnat_cache_ebl(1);
-			pr_debug("[HNAT-TPX-5-B017] BIND 5-tuple matched: evicted sip=%pI4 dip=%pI4 + cache flushed\n",
-				 &iph->saddr, &iph->daddr);
-		}
+	spin_lock_bh(&hnat_priv->entry_lock);
+	if (entry_hnat_is_bound(entry) &&
+	    hnat_ipv4_policy_current(skb, entry) &&
+	    hnat_ipv4_tuple_matches(entry, &tuple)) {
+		hnat_invalidate_bound(entry);
+		hnat_cache_ebl(1);
+		pr_debug("hnat: evicted a TPROXY binding (entry=%u)\n",
+			 skb_hnat_entry(skb));
 	}
-
-	/* B-017: Remove ct->mark |= 0x8000 write.
-	 *
-	 * Reason 1 (dead code): The only consumer of this write was
-	 * mtk_hnat_tproxy_connmark_check_v4(), which was deleted in commit
-	 * 8fb160ffb5.  No code in this driver reads ct->mark for the 0x8000 bit
-	 * anymore.  Keeping the write is pure overhead.
-	 *
-	 * Reason 2 (potential CONNMARK side-effect): eqos/loadbalance install:
-	 *   POSTROUTING -m conntrack --ctstate NEW -j CONNMARK --save-mark
-	 * This saves skb->mark into ct->mark for every NEW packet.  For TPROXY
-	 * flows the NEW packet is delivered LOCAL_IN (not POSTROUTING), so
-	 * save-mark does not fire and ct->mark retains the 0x8000 we write here.
-	 * Subsequently, if loadbalance is active without the tproxy_mark_guard
-	 * (init.d/eqos L78 restore-mark path has no ! --mark 0x8000/0x8000),
-	 * 0x8000 can leak into skb->mark of ESTABLISHED packets on some code
-	 * paths, causing tproxy_protection_v4 to fire again per packet and
-	 * repeatedly memset(FOE, 0), preventing HNAT from ever binding those
-	 * flows (intermittent latency, B-017).
-	 *
-	 * tproxy_protection_v4 already gates on skb->mark & 0x8000 set by
-	 * iptables TPROXY at MANGLE(-150) — no ct->mark persistence needed.
-	 */
-	pr_debug("[HNAT-TPX-B017-01] done (ct->mark write removed: dead code + CONNMARK leak prevention)\n");
+	spin_unlock_bh(&hnat_priv->entry_lock);
 	return NF_ACCEPT;
 }
 
