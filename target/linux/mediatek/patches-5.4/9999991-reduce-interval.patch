@@ -301,7 +301,7 @@ index a43661432..248d0c7c6 100644
  	u32 quantum = 256;
  	u32 i;
  
-@@ -2333,10 +2508,29 @@ static int cake_config_precedence(struct Qdisc *sch)
+@@ -2333,10 +2508,33 @@ static int cake_config_precedence(struct Qdisc *sch)
  	for (i = 0; i < q->tin_cnt; i++) {
  		struct cake_tin_data *b = &q->tins[i];
  
@@ -328,13 +328,17 @@ index a43661432..248d0c7c6 100644
 -		b->tin_quantum = max_t(u16, 1U, quantum);
 +		if (i == 7) {
 +			b->tin_quantum = 65535;
++		} else if (i == 6) {
++			b->tin_quantum = 4096;
++		} else if (i == 2) {
++			b->tin_quantum = 1024;
 +		} else {
 +			b->tin_quantum = max_t(u16, 1U, quantum);
 +		}
  
  		/* calculate next class's parameters */
  		rate  *= 7;
-@@ -2397,8 +2591,8 @@ static int cake_config_diffserv8(struct Qdisc *sch)
+@@ -2397,8 +2595,8 @@ static int cake_config_diffserv8(struct Qdisc *sch)
  {
  /*	Pruned list of traffic classes for typical applications:
   *
@@ -345,7 +349,7 @@ index a43661432..248d0c7c6 100644
   *		Interactive Shell        (CS2, TOS1)
   *		Low Latency Transactions (AF2x, TOS4)
   *		Video Streaming          (AF4x, AF3x, CS3)
-@@ -2411,7 +2605,7 @@ static int cake_config_diffserv8(struct Qdisc *sch)
+@@ -2411,7 +2609,7 @@ static int cake_config_diffserv8(struct Qdisc *sch)
  
  	struct cake_sched_data *q = qdisc_priv(sch);
  	u32 mtu = psched_mtu(qdisc_dev(sch));
@@ -354,7 +358,7 @@ index a43661432..248d0c7c6 100644
  	u32 quantum = 256;
  	u32 i;
  
-@@ -2425,10 +2619,31 @@ static int cake_config_diffserv8(struct Qdisc *sch)
+@@ -2425,10 +2623,33 @@ static int cake_config_diffserv8(struct Qdisc *sch)
  	for (i = 0; i < q->tin_cnt; i++) {
  		struct cake_tin_data *b = &q->tins[i];
  
@@ -381,22 +385,13 @@ index a43661432..248d0c7c6 100644
 -		b->tin_quantum = max_t(u16, 1U, quantum);
 +		if (i == 7) {
 +			b->tin_quantum = 65535;
++		} else if (i == 6) {
++			b->tin_quantum = 4096;
 +		} else if (i == 2) {
-+			b->tin_quantum = 65535;
++			b->tin_quantum = 1024;
 +		} else {
 +			b->tin_quantum = max_t(u16, 1U, quantum);
 +		}
  
  		/* calculate next class's parameters */
  		rate  *= 7;
-@@ -2717,8 +2932,8 @@ static int cake_init(struct Qdisc *sch, struct nlattr *opt,
- 
- 	q->rate_bps = 0; /* unlimited by default */
- 
--	q->interval = 100000; /* 100ms default */
--	q->target   =   5000; /* 5ms: codel RFC argues
-+	q->interval = 10000; /* 100ms default */
-+	q->target   =   3000; /* 5ms: codel RFC argues
- 			       * for 5 to 10% of interval
- 			       */
- 	q->rate_flags |= CAKE_FLAG_SPLIT_GSO;

@@ -1,4 +1,4 @@
-net: preserve CAKE mode controls and share EQOS IPv4 priority
+net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 
 --- a/net/core/Makefile
 +++ b/net/core/Makefile
@@ -13,16 +13,19 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
  obj-$(CONFIG_NET_SOCK_MSG) += skmsg.o
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -79,6 +79,8 @@
+@@ -79,6 +79,11 @@
  #include <net/netfilter/nf_conntrack.h>
  #include <net/netfilter/nf_conntrack_core.h>
  #include <net/netfilter/nf_conntrack_tuple.h>
  #endif
 +
++#include <linux/if_pppox.h>
++#include <linux/ppp_defs.h>
++#include <linux/ratelimit.h>
 +#include <net/mtk_eqos.h>
  
  #define CAKE_SET_WAYS (8)
-@@ -1620,232 +1622,139 @@
+@@ -1620,232 +1625,234 @@
  	}
  }
  
@@ -74,6 +77,8 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 -static bool is_nat_target_ip_check(struct sk_buff *skb, ip_range_check_fn check)
 -{
 -	struct iphdr _iph;
++static DEFINE_RATELIMIT_STATE(cake_eqos_rs, HZ, 2);
++
 +static enum mtk_eqos_traffic
 +cake_ipv4_endpoints(const struct mtk_eqos_policy *policy,
 +		    const struct iphdr *iph, bool small_udp)
@@ -88,7 +93,7 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 +}
 +
 +static enum mtk_eqos_traffic
-+cake_ipv4_priority(struct Qdisc *sch, const struct sk_buff *skb)
++cake_eqos_priority(struct Qdisc *sch, const struct sk_buff *skb)
 +{
 +	const struct mtk_eqos_policy *policy;
 +	struct iphdr header;
@@ -151,26 +156,82 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 +	if (eth_type_vlan(proto)) {
 +		if (skb_mac_header_was_set(skb))
 +			nhoff = skb_mac_offset(skb) + ETH_HLEN;
-+		if (nhoff < 0)
++		if (nhoff < 0) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
 +			return MTK_EQOS_NORMAL;
++		}
 +		while (eth_type_vlan(proto)) {
 +			struct vlan_hdr vhdr, *vh;
 +
 +			vh = skb_header_pointer(skb, nhoff, sizeof(vhdr), &vhdr);
-+			if (!vh || !--depth)
++			if (!vh || !--depth) {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
 +				return MTK_EQOS_NORMAL;
++			}
 +			proto = vh->h_vlan_encapsulated_proto;
 +			nhoff += sizeof(vhdr);
 +		}
 +	} else if (nhoff < 0) {
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
 +		return MTK_EQOS_NORMAL;
 +	}
-+	if (proto != htons(ETH_P_IP))
++
++	if (proto == htons(ETH_P_PPP_SES)) {
++		struct {
++			struct pppoe_hdr hdr;
++			__be16 proto;
++		} __packed pppoe, *ph;
++
++		if (skb_mac_header_was_set(skb) && nhoff <= skb_mac_offset(skb))
++			nhoff = skb_mac_offset(skb) + ETH_HLEN;
++		ph = skb_header_pointer(skb, nhoff, sizeof(pppoe), &pppoe);
++		if (!ph || ph->hdr.ver != 1 || ph->hdr.type != 1 ||
++		    ph->hdr.code != 0) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
++			return MTK_EQOS_NORMAL;
++		}
++		if (ph->proto == htons(PPP_IP)) {
++			proto = htons(ETH_P_IP);
++			nhoff += sizeof(pppoe);
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_PPPOE_UNWRAP);
++		} else if (ph->proto == htons(PPP_IPV6)) {
++			proto = htons(ETH_P_IPV6);
++			nhoff += sizeof(pppoe);
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_PPPOE_UNWRAP);
++		} else {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
++			return MTK_EQOS_NORMAL;
++		}
++	}
++
++	if (proto == htons(ETH_P_IPV6)) {
++		if (skb_mac_header_was_set(skb) &&
++		    skb_mac_offset(skb) + ETH_HLEN <= nhoff) {
++			struct ethhdr _eth;
++			const struct ethhdr *eth;
++
++			eth = skb_header_pointer(skb, skb_mac_offset(skb),
++						 sizeof(_eth), &_eth);
++			if (eth && (mtk_eqos_mac_is_vip(eth->h_source) ||
++				    mtk_eqos_mac_is_vip(eth->h_dest))) {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_V6_MAC);
++				return MTK_EQOS_VIP;
++			}
++		}
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NORMAL);
 +		return MTK_EQOS_NORMAL;
++	}
++
++	if (proto != htons(ETH_P_IP)) {
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
++		return MTK_EQOS_NORMAL;
++	}
 +
 +	iph = skb_header_pointer(skb, nhoff, sizeof(header), &header);
-+	if (!iph || iph->version != 4 || iph->ihl < 5)
++	if (!iph || iph->version != 4 || iph->ihl < 5) {
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NON_IP);
 +		return MTK_EQOS_NORMAL;
++	}
 +
 +	small_udp = iph->protocol == IPPROTO_UDP && !skb_is_gso(skb) &&
 +		    !(iph->frag_off & htons(IP_MF | IP_OFFSET)) &&
@@ -220,17 +281,28 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 -
 +
 +		if (ct && nf_ct_l3num(ct) == NFPROTO_IPV4) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_HIT);
 +			orig = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
 +			reply = nf_ct_tuple(ct, IP_CT_DIR_REPLY);
 +			header.saddr = orig->src.u3.ip;
 +			header.daddr = reply->src.u3.ip;
 +			traffic = max(traffic, cake_ipv4_endpoints(policy, &header, small_udp));
++		} else if (traffic != MTK_EQOS_VIP) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_MISS);
 +		}
 +		if (hash)
 +			nf_ct_put(ct);
 +	}
 +#endif
 +	rcu_read_unlock();
++
++	if (traffic == MTK_EQOS_VIP)
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_V4);
++	else if (traffic == MTK_EQOS_GAME)
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_GAME_109);
++	else
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NORMAL);
++
 +	return traffic;
 +}
  
@@ -309,18 +381,44 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 +	bool wash = !!(q->rate_flags & CAKE_FLAG_WASH);
 +	u8 dscp = wash ? cake_handle_diffserv(skb, true) : 0;
 +
-+	if (q->tin_mode == CAKE_DIFFSERV_BESTEFFORT)
++	if (q->tin_mode == CAKE_DIFFSERV_BESTEFFORT) {
++		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_BESTEFFORT_SKIP);
 +		return &q->tins[0];
++	}
 +
 +	if (q->tin_cnt > 1) {
-+		enum mtk_eqos_traffic traffic = cake_ipv4_priority(sch, skb);
 +		u32 highest = q->tin_order[q->tin_cnt - 1];
 +		u32 second = q->tin_order[q->tin_cnt - 2];
++		enum mtk_eqos_traffic traffic;
 +
-+		if (traffic == MTK_EQOS_VIP)
++		if (mtk_eqos_proxy_vip_enabled() && (skb->mark & 0x4000)) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_PROXY);
++			if (unlikely(mtk_eqos_trace_enabled()) &&
++			    __ratelimit(&cake_eqos_rs))
++				pr_info("cake_eqos: VIP_PROXY dev=%s mark=0x%x tin=%u\n",
++					qdisc_dev(sch)->name, skb->mark, highest);
 +			return &q->tins[highest];
-+		if (traffic == MTK_EQOS_GAME)
-+			return &q->tins[q->tin_cnt > 2 ? second : highest];
++		}
++
++		traffic = cake_eqos_priority(sch, skb);
++		if (traffic == MTK_EQOS_VIP) {
++			if (unlikely(mtk_eqos_trace_enabled()) &&
++			    __ratelimit(&cake_eqos_rs))
++				pr_info("cake_eqos: VIP dev=%s proto=0x%04x mark=0x%x tin=%u\n",
++					qdisc_dev(sch)->name, ntohs(skb->protocol),
++					skb->mark, highest);
++			return &q->tins[highest];
++		}
++		if (traffic == MTK_EQOS_GAME) {
++			u32 game_tin = q->tin_cnt > 2 ? second : highest;
++
++			if (unlikely(mtk_eqos_trace_enabled()) &&
++			    __ratelimit(&cake_eqos_rs))
++				pr_info("cake_eqos: GAME_109 dev=%s len=%u tin=%u\n",
++					qdisc_dev(sch)->name, qdisc_pkt_len(skb),
++					game_tin);
++			return &q->tins[game_tin];
++		}
 +	}
 +
  	mark = (skb->mark & q->fwmark_mask) >> q->fwmark_shft;
@@ -377,7 +475,7 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
  
  	return &q->tins[tin];
  }
-@@ -2532,18 +2441,18 @@
+@@ -2532,18 +2539,18 @@
  		if (i > 5) {
  			if (i == 7) {
  				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
@@ -400,7 +498,7 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
  			}
  		}
  
-@@ -2645,18 +2554,18 @@
+@@ -2649,18 +2656,18 @@
  		if (i > 5) {
  			if (i == 7) {
  				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),

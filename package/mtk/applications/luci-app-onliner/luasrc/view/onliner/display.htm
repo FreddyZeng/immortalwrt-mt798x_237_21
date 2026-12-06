@@ -192,7 +192,7 @@ var chartRegistry = {},
 	trafficPeriods = [],
 	trafficData = { columns: [], data: [] },
 	hostNames = {},
-	hostInfo = <%=luci.util.serialize_json(luci.sys.net.host_hints())%>,
+	hostInfo = <%=(luci.util.serialize_json(luci.sys.net.host_hints()):gsub("</", "<\\/"))%>,
 	ouiData = [];
 
 
@@ -229,7 +229,7 @@ Chart.defaults.global.customTooltips = function(tooltip) {
 	var pos = off(tooltip.chart.canvas);
 
 	tooltipEl.className = tooltip.yAlign;
-	tooltipEl.innerHTML = tooltip.text[0];
+	tooltipEl.textContent = tooltip.text[0];
 
 	tooltipEl.style.opacity = 1;
 	tooltipEl.style.left = pos[0] + tooltip.x + 'px';
@@ -255,11 +255,11 @@ function kpi(id, val1, val2, val3)
 	var e = document.getElementById(id);
 
 	if (val1 && val2 && val3)
-		e.innerHTML = '<%:%s, %s and %s%>'.format(val1, val2, val3);
+		e.textContent = '<%:%s, %s and %s%>'.format(val1, val2, val3);
 	else if (val1 && val2)
-		e.innerHTML = '<%:%s and %s%>'.format(val1, val2);
+		e.textContent = '<%:%s and %s%>'.format(val1, val2);
 	else if (val1)
-		e.innerHTML = val1;
+		e.textContent = val1;
 
 	e.parentNode.style.display = val1 ? 'list-item' : '';
 }
@@ -384,7 +384,7 @@ function fetchData(period)
 		for (var i = 0; i < addrs.length; i++)
 			if (ipAddrs.indexOf(addrs[i].ip) < 0)
 				ipAddrs.push(addrs[i].ip);
-		if (hostNames.length == 0){
+		if (Object.keys(hostNames).length === 0 && ipAddrs.length > 0){
 			XHR.get('<%=url("admin/nlbw/ptr")%>/' + ipAddrs.join('/'), null, function(xhr, res) {
 				if (res !== null && typeof(res) === 'object')
 					hostNames = res;
@@ -430,22 +430,23 @@ function renderHostDetail()
 	var rxData = [], txData = [];
 
 	table.innerHTML = '<tr>' +
-		'<th>%s</th>'.format(label || col) +
+		'<th></th>' +
 		'<th><%:Conn.%></th>' +
 		'<th colspan="2"><%:Down. (Bytes / Pkts.)%></th>' +
 		'<th colspan="2"><%:Up. (Bytes / Pkts.)%></th>' +
 	'</tr>';
+	table.rows[0].cells[0].textContent = label || col || '';
 
 	for (var i = 0; i < detailData.length; i++) {
 		var rec = detailData[i],
 		    row = table.insertRow(-1);
 
-		row.insertCell(-1).innerHTML = rec[col] || '<%:other%>';
-		row.insertCell(-1).innerHTML = "%1000.2m".format(rec.conns);
-		row.insertCell(-1).innerHTML = "%1024.2mB".format(rec.rx_bytes);
-		row.insertCell(-1).innerHTML = "%1000.2mP".format(rec.rx_pkts);
-		row.insertCell(-1).innerHTML = "%1024.2mB".format(rec.tx_bytes);
-		row.insertCell(-1).innerHTML = "%1000.2mP".format(rec.tx_pkts);
+		row.insertCell(-1).textContent = rec[col] || '<%:other%>';
+		row.insertCell(-1).textContent = "%1000.2m".format(rec.conns);
+		row.insertCell(-1).textContent = "%1024.2mB".format(rec.rx_bytes);
+		row.insertCell(-1).textContent = "%1000.2mP".format(rec.rx_pkts);
+		row.insertCell(-1).textContent = "%1024.2mB".format(rec.tx_bytes);
+		row.insertCell(-1).textContent = "%1000.2mP".format(rec.tx_pkts);
 
 		rxData.push({
 			label: ['%s: %%1024.2mB'.format(rec[col] || '<%:other%>'), row],
@@ -488,17 +489,25 @@ function renderHostDetail()
 	return false;
 }
 
-function formatHostname(dns)
+function setHostnameCell(cell, dns)
 {
-	if (dns === undefined || dns === null || dns === '')
-		return '-';
+	cell.textContent = '';
+	if (dns === undefined || dns === null || dns === '') {
+		cell.textContent = '-';
+		return;
+	}
 
-	dns = dns.split('.')[0];
+	dns = String(dns).split('.')[0];
 
-	if (dns.length > 12)
-		return '<span title="%q">%q</span>'.format(dns, dns);
+	if (dns.length > 12) {
+		var span = document.createElement('span');
+		span.title = dns;
+		span.textContent = dns;
+		cell.appendChild(span);
+		return;
+	}
 
-	return '%h'.format(dns);
+	cell.textContent = dns;
 }
 
 function renderHostData()
@@ -536,16 +545,16 @@ function renderHostData()
 		    link1.href = '#' + rec.mac;
 		    link1.setAttribute('data-col', 'ip');
 		    link1.setAttribute('data-label', '<%:Source IP%>');
-		    link1.innerHTML = (mac !== '00:00:00:00:00:00') ? mac : '<%:other%>';
+		    link1.textContent = (mac !== '00:00:00:00:00:00') ? mac : '<%:other%>';
 
 		var link2 = document.createElement('a');
 		    link2.onclick = renderHostDetail;
 		    link2.href = '#' + rec.mac;
 		    link2.setAttribute('data-col', 'layer7');
 		    link2.setAttribute('data-label', '<%:Protocol%>');
-		    link2.innerHTML = "%1000.2m".format(rec.conns);
+		    link2.textContent = "%1000.2m".format(rec.conns);
 
-		cell.innerHTML = formatHostname(dns);
+		setHostnameCell(cell, dns);
 		cell.className = 'hostname';
 
 		row.insertCell(-1).appendChild(link1);
@@ -612,12 +621,12 @@ function renderLayer7Data()
 			label: ["%s: %%.2mB".format(rec.layer7 || '<%:other%>'), row]
 		});
 
-		row.insertCell(-1).innerHTML = rec.layer7 || '<%:other%>';
-		row.insertCell(-1).innerHTML = "%1000m".format(rec.conns);
-		row.insertCell(-1).innerHTML = "%1024.2mB".format(rec.rx_bytes);
-		row.insertCell(-1).innerHTML = "%1000.2mP".format(rec.rx_pkts);
-		row.insertCell(-1).innerHTML = "%1024.2mB".format(rec.tx_bytes);
-		row.insertCell(-1).innerHTML = "%1000.2mP".format(rec.tx_pkts);
+		row.insertCell(-1).textContent = rec.layer7 || '<%:other%>';
+		row.insertCell(-1).textContent = "%1000m".format(rec.conns);
+		row.insertCell(-1).textContent = "%1024.2mB".format(rec.rx_bytes);
+		row.insertCell(-1).textContent = "%1000.2mP".format(rec.rx_pkts);
+		row.insertCell(-1).textContent = "%1024.2mB".format(rec.tx_bytes);
+		row.insertCell(-1).textContent = "%1000.2mP".format(rec.tx_pkts);
 
 		if (rec.layer7) {
 			topRx.push([rec.rx_bytes, rec.layer7]);
@@ -719,11 +728,11 @@ function renderIPv6Data()
 		    rec6 = records[mac][6];
 
 		cell1.setAttribute('rowspan', 2);
-		cell1.innerHTML = formatHostname(dns);
+		setHostnameCell(cell1, dns);
 		cell1.className = 'hostname';
 
 		cell2.setAttribute('rowspan', 2);
-		cell2.innerHTML = mac;
+		cell2.textContent = mac;
 
 		row.insertCell(-1).innerHTML = 'IPv4';
 		row.insertCell(-1).innerHTML = rec4 ? "%1024.2mB".format(rec4.rx_bytes) : '-';
@@ -912,10 +921,6 @@ function bubbleDismiss()
 		};
 		xhr.send(null);
 	});
-	XHR.get('<%=url("admin/nlbw/ptr")%>/' + ipAddrs.join('/'), null, function(xhr, res) {
-			if (res !== null && typeof(res) === 'object')
-				hostNames = res;
-		});
 //]]></script>
 
 <%+footer%>

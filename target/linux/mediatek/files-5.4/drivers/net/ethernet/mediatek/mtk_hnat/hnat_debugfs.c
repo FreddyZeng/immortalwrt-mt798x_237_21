@@ -2526,6 +2526,79 @@ static const struct file_operations hnat_invalidate_ipv4_fops = {
 	.llseek = no_llseek,
 };
 
+static int hnat_eqos_stats_show(struct seq_file *m, void *private)
+{
+	struct mtk_hnat *h = m->private;
+
+	seq_printf(m, "bind_vip_up_q0=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_vip_up_q0));
+	seq_printf(m, "bind_vip_dn_q32=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_vip_dn_q32));
+	seq_printf(m, "bind_game_up_q1=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_game_up_q1));
+	seq_printf(m, "bind_game_dn_q33=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_game_dn_q33));
+	seq_printf(m, "bind_wrr_up=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_wrr_up));
+	seq_printf(m, "bind_wrr_dn=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_wrr_dn));
+	seq_printf(m, "bind_limited=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_limited));
+	seq_printf(m, "bind_fqos0_from_ext=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_fqos0_from_ext));
+	seq_printf(m, "bind_non_vip_q0_prevented=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.bind_non_vip_q0_prevented));
+	seq_printf(m, "tproxy_evict=%lld\n",
+		   (long long)atomic64_read(&h->eqos_stats.tproxy_evict));
+	return 0;
+}
+
+static int hnat_eqos_stats_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, hnat_eqos_stats_show, inode->i_private);
+}
+
+static ssize_t hnat_eqos_stats_write(struct file *file, const char __user *buf,
+				     size_t count, loff_t *ppos)
+{
+	struct seq_file *m = file->private_data;
+	struct mtk_hnat *h = m->private;
+	char cmd[16];
+	size_t len;
+
+	if (!count || count >= sizeof(cmd))
+		return -EINVAL;
+	if (copy_from_user(cmd, buf, count))
+		return -EFAULT;
+	cmd[count] = '\0';
+	len = strcspn(cmd, " \t\r\n");
+	cmd[len] = '\0';
+	if (strcmp(cmd, "0") && strcmp(cmd, "reset"))
+		return -EINVAL;
+
+	atomic64_set(&h->eqos_stats.bind_vip_up_q0, 0);
+	atomic64_set(&h->eqos_stats.bind_vip_dn_q32, 0);
+	atomic64_set(&h->eqos_stats.bind_game_up_q1, 0);
+	atomic64_set(&h->eqos_stats.bind_game_dn_q33, 0);
+	atomic64_set(&h->eqos_stats.bind_wrr_up, 0);
+	atomic64_set(&h->eqos_stats.bind_wrr_dn, 0);
+	atomic64_set(&h->eqos_stats.bind_limited, 0);
+	atomic64_set(&h->eqos_stats.bind_fqos0_from_ext, 0);
+	atomic64_set(&h->eqos_stats.bind_non_vip_q0_prevented, 0);
+	atomic64_set(&h->eqos_stats.tproxy_evict, 0);
+	*ppos += count;
+	return count;
+}
+
+static const struct file_operations hnat_eqos_stats_fops = {
+	.owner = THIS_MODULE,
+	.open = hnat_eqos_stats_open,
+	.read = seq_read,
+	.write = hnat_eqos_stats_write,
+	.llseek = seq_lseek,
+	.release = single_release,
+};
+
 int hnat_init_debugfs(struct mtk_hnat *h)
 {
 	int ret = 0;
@@ -2565,6 +2638,8 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 
 	debugfs_create_file("invalidate_ipv4", 0200, root, h,
 			    &hnat_invalidate_ipv4_fops);
+	debugfs_create_file("eqos_stats", 0644, root, h,
+			    &hnat_eqos_stats_fops);
 	debugfs_create_file("all_entry", S_IRUGO, root, h, &hnat_debug_fops);
 	debugfs_create_file("external_interface", S_IRUGO, root, h,
 			    &hnat_ext_fops);

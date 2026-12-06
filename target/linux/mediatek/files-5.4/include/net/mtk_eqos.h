@@ -12,12 +12,31 @@ enum mtk_eqos_traffic {
 	MTK_EQOS_VIP,
 };
 
+enum mtk_eqos_stat_id {
+	MTK_EQOS_STAT_CAKE_VIP_V4 = 0,
+	MTK_EQOS_STAT_CAKE_VIP_V6_MAC,
+	MTK_EQOS_STAT_CAKE_VIP_PROXY,
+	MTK_EQOS_STAT_CAKE_GAME_109,
+	MTK_EQOS_STAT_CAKE_NORMAL,
+	MTK_EQOS_STAT_CAKE_BESTEFFORT_SKIP,
+	MTK_EQOS_STAT_CAKE_PPPOE_UNWRAP,
+	MTK_EQOS_STAT_CAKE_NON_IP,
+	MTK_EQOS_STAT_CAKE_CT_HIT,
+	MTK_EQOS_STAT_CAKE_CT_MISS,
+	MTK_EQOS_STAT_MAX,
+};
+
 struct mtk_eqos_policy;
 
 /* Keep the same RCU read-side section across a packet's endpoint lookups. */
 const struct mtk_eqos_policy *mtk_eqos_ipv4_policy(void);
 enum mtk_eqos_traffic
 mtk_eqos_ipv4_classify(const struct mtk_eqos_policy *policy, __be32 addr);
+
+bool mtk_eqos_mac_is_vip(const u8 *mac);
+bool mtk_eqos_proxy_vip_enabled(void);
+bool mtk_eqos_trace_enabled(void);
+void mtk_eqos_stat_inc(enum mtk_eqos_stat_id id);
 
 static inline enum mtk_eqos_traffic mtk_eqos_ipv4_class(__be32 addr)
 {

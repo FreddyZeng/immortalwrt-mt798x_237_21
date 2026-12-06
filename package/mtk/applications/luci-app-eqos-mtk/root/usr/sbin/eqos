@@ -2,79 +2,29 @@
 # eqos - Hardware QoS management script
 #
 # ═══════════════════════════════════════════════════════════════
-#  IPv4 队列分配规则（已通过代码逐行审计验证）
+#  IPv4 队列分配规则
 # ═══════════════════════════════════════════════════════════════
 #
 # SP 专属队列（Strict Priority，最高优先级，零共享）：
 #   Q0  (DSCP=0 ) : VIP 上传 SP EF  — 仅 VIP 设备占用
 #   Q32 (DSCP=32) : VIP 下载 SP EF  — 仅 VIP 设备占用
-#   Q1  (DSCP=1 ) : 游戏上传 SP EF  — 109.x 子网 UDP≤300B
-#   Q33 (DSCP=33) : 游戏下载 SP EF  — 109.x 子网 UDP≤300B
-#
-# VIP 设备判定（满足任一条件即为 VIP → Q0/Q32）：
-#   ① 静态 u32 规则（FORWARD 链静态规则；显式限速设备有最终覆盖规则）：
-#        条件：-s/-d 192.168.0.0/16（只适用于 192.168.x.x 地址段）
-#             AND 第三段 0x6E-0x77 = 110-119
-#             AND 第四段 0x0A-0x27 = 10-39
-#        即：192.168.{110-119}.{10-39} → Q0(上传) / Q32(下载)
-#        第四段 .1-.9   = 不在 VIP 范围（走 WRR 普通槽）
-#        第四段 .40-.254 = 不在 VIP 范围（DHCP 下发范围，走 WRR）
-#   ② eqos add comment=64 或 comment=vip（eqos chain 头部插入）：
-#        适用于任意 IP 的设备，在 LuCI 中显式标记为 VIP
-#        → DSCP=0 (upload), DSCP=32 (download) → Q0/Q32
+#   Q1  (DSCP=1 ) : 游戏上传 SP EF  — 109.x 子网 UDP（排除 443/80 等大流端口）
+#   Q33 (DSCP=33) : 游戏下载 SP EF  — 109.x 子网 UDP（排除 443/80 等大流端口）
 #
 # WRR 普通槽（per-user 隔离，AF41）：
 #   Q2-Q30  (DSCP=2-30 ) : 上传 WRR sch2 — 29 个用户 hash 槽
 #   Q34-Q62 (DSCP=34-62) : 下载 WRR sch3 — 29 个用户 hash 槽
-#   兜底默认（所有未匹配设备）：
-#     iptables_start_prepare() 把所有 LAN 上传默认设为 DSCP=2 (Q2)
-#     iptables_start_prepare() 把所有 LAN 下载默认设为 DSCP=34 (Q34)
-#     → 任何未在 eqos/dhcp_mark 中配置的设备自动进入 WRR
-#   精确分槽路径（覆盖默认值）：
-#     路径 A — eqos add（rates=0 且 comment≠vip）：
-#       Branch 3：MD5 hash → slot 2-30，upload DSCP=slot，download DSCP=slot+32
-#     路径 B — eqos-dhcp.sh（DHCP 设备，需 smarthqos=1）：
-#       MAC 哈希 → MARK 2-30，iptables DSCP=MARK(upload) / MARK+32(download)
-#
-# 109.x 子网的完整流量路径：
-#   UDP ≤300B → FORWARD 链静态规则 → DSCP=1/33 → Q1/Q33 (SP EF)
-#     （若该 IP 被显式配置为限速设备，最终覆盖规则会改回 Q31/Q63）
-#   其余（TCP / UDP>300B）→ 兜底默认 DSCP=2/34 → Q2/Q34 WRR
-#     （若该设备已配置 eqos add 或 eqos-dhcp.sh 处理，则用精确 hash 槽）
-#
-# 手动指定任意 IP 段的设备：
-#   无论第四段是 .1-.9 / .40-.254 还是其他范围，
-#   未配置则走兜底 DSCP=2/34（WRR），配置了则走对应规则
 #
 # 限速队列（所有限速设备共享，BE）：
 #   Q31 (DSCP=31) : 限速上传 WRR BE sch2
 #   Q63 (DSCP=63) : 限速下载 WRR BE sch3
-#   触发条件：eqos add 时 dl>0 OR up>0（任一非零均走限速队列）
-#   注意：限速设备同时使用 eqos 链头规则和 FORWARD 链最终覆盖规则，
-#   即使命中 109 小包或静态 VIP 规则，最后仍进入 Q31/Q63。
-#   限速完全由硬件实现：Q31/Q63 使用 WRR BE 调度器（最低优先级），
-#   拥塞时 VIP/WRR 流量优先发送，限速设备只获得剩余带宽。
-#   无软件 tc HTB，无 IFB 设备，零 CPU 开销。
 #
 # ═══════════════════════════════════════════════════════════════
-#  IPv6 队列分配规则（2 类，按 MAC 识别，无 u32 IP 匹配）
+#  IPv6 队列分配规则（按 MAC 识别，仅操作低 6 bit 掩码 0x3f）
 # ═══════════════════════════════════════════════════════════════
-#
-# 类型 1 — 普通 WRR（无限速配置的设备）：
-#   上传：ip6tables -m mac --mac-source MAC -j MARK --set-mark {2-30}
-#   下载：ebtables  -p ipv6 -d MAC -j mark --mark-set {34-62}
-#   值：mark+32，即 MARK=2 → ebtables=34，MARK=30 → ebtables=62
-#   来源：eqos-dhcp.sh（DHCP 设备）或 eqos add Branch 3（有 MAC 参数时）
-#   与 IPv4 对应设备共享同一 WRR hash slot
-#
-# 类型 2 — 限速队列（LuCI 配置了带宽限速的设备）：
-#   上传：ip6tables -m mac --mac-source MAC -j MARK --set-mark 31
-#   下载：ebtables  -p ipv6 -d MAC -j mark --mark-set 63
-#   来源：eqos add Branch 2（dl>0 或 up>0 时，有 MAC 参数）
-#   进入 Q31/Q63 限速队列（与 IPv4 限速设备共用）
-#
-# 注：IPv6 无 SP VIP 队列（DSCP=0/32 机制不适用于 IPv6）
-#     VIP 优先级仅由 IPv4 地址的 u32 规则和 eqos chain 规则承担
+#   上传：ip6tables -m mac --mac-source MAC -j MARK --set-xmark {0|2-30|31}/0x3f
+#   下载：ebtables  -p ipv6 -d MAC -j mark --mark-and 0xffffffc0 / --mark-or {32|34-62|63}
+#   VIP MAC 同步至 /sys/module/mtk_eqos_policy/parameters/vip_macs 供 HNAT & CAKE 识别。
 
 rl_max_file="/tmp/rl_max_rates"
 
@@ -97,10 +47,6 @@ log_debug() {
 }
 
 # 更新 Q31/Q63 的硬件 max_rate shaper。
-# 取本次调用的 dl/up 与历史最大值比较，写入较大值到 qdma_txq31/txq63。
-# 参数：$1=dl_kbps（下载速率，0表示不限）  $2=up_kbps（上传速率，0表示不限）
-# Q31 格式：sch=2(sch2) min_en=0 min_rate=0 max_en=1 max_rate=<kbps> weight=4 resv=4
-# Q63 格式：sch=3(sch3) min_en=0 min_rate=0 max_en=1 max_rate=<kbps> weight=4 resv=4
 update_rl_hw_rate() {
     local cur_dl=${1:-0}
     local cur_up=${2:-0}
@@ -126,21 +72,24 @@ update_rl_hw_rate() {
     fi
 }
 
-# start_qos() 已移除：不使用软件限速（tc HTB/IFB）。
-# 限速完全由硬件 Q31/Q63 WRR BE 队列承担。
-
 cleanup_ipv6_mac_rules() {
     local mac="$1"
     local d
     [ -n "$mac" ] || return 0
 
-    for d in $(seq 2 31); do
+    for d in 0 $(seq 2 31); do
         while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
-            -j MARK --set-mark $d 2>/dev/null; do :; done
+            -j MARK --set-xmark "$d/0x3f" 2>/dev/null; do :; done
+        while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
+            -j MARK --set-mark "$d" 2>/dev/null; do :; done
     done
-    for d in $(seq 34 63); do
+    while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
+        -j mark --mark-and 0xffffffc0 --mark-target CONTINUE 2>/dev/null; do :; done
+    for d in 32 $(seq 34 63); do
         while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
-            -j mark --mark-set $d 2>/dev/null; do :; done
+            -j mark --mark-or "$d" --mark-target CONTINUE 2>/dev/null; do :; done
+        while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
+            -j mark --mark-set "$d" 2>/dev/null; do :; done
     done
 }
 
@@ -173,7 +122,6 @@ stop_queues() {
 
 start_queues() {
     # sch0: Strict Priority for upload  (Q0=VIP, Q1=game → absolute priority)
-    # enable=1, sp mode (BIT(15)=0), rate=10G (effectively unlimited)
     echo 1 sp 10000000 > /sys/kernel/debug/hnat/qdma_sch0 || return 1
     # sch1: Strict Priority for download (Q32=VIP, Q33=game → absolute priority)
     echo 1 sp 10000000 > /sys/kernel/debug/hnat/qdma_sch1 || return 1
@@ -183,8 +131,6 @@ start_queues() {
     # Q1:  Game upload SP → sch0, no rate limit
     echo 0 0 0 0 0 0 0 > /sys/kernel/debug/hnat/qdma_txq1 || return 1
     # Q2-Q30: WRR per-user upload → sch2 (AF41, normal priority)
-    # MUST be explicit: stop_queues resets Q0-31 to sch=0 (SP).
-    # Without this loop, normal devices would run at SP priority = same as VIP.
     for i in $(seq 2 30); do
         echo 2 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i || return 1
     done
@@ -195,7 +141,6 @@ start_queues() {
     # Q33: Game download SP → sch1, no rate limit
     echo 1 0 0 0 0 0 0 > /sys/kernel/debug/hnat/qdma_txq33 || return 1
     # Q34-Q62: WRR per-user download → sch3 (AF41, normal priority)
-    # MUST be explicit: stop_queues resets Q32-63 to sch=1 (SP).
     for i in $(seq 34 62); do
         echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i || return 1
     done
@@ -260,10 +205,12 @@ case "$1" in
         fi
         if [ "$ipv6" = 1 ] && [ -n "$macaddr" ]; then
             cleanup_ipv6_mac_rules "$macaddr"
-            ip6tables -t mangle -I eqos 1 -m mac --mac-source "$macaddr" \
-                -j MARK --set-mark "$wrr_id" || exit 1
+            ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
+                -j MARK --set-xmark "$wrr_id/0x3f" || exit 1
             ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
-                -j mark --mark-set "$((wrr_id + 32))" || exit 1
+                -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || exit 1
+            ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
+                -j mark --mark-or "$((wrr_id + 32))" --mark-target CONTINUE || exit 1
         fi
         ;;
 
@@ -276,7 +223,7 @@ case "$1" in
         echo ""
         echo "Queue layout:"
         echo "  Q0/Q32  : VIP SP        (static 192.168.11x.10-39 OR comment=64/vip)"
-        echo "  Q1/Q33  : Game SP       (109.x UDP<=300B, automatic FORWARD rule)"
+        echo "  Q1/Q33  : Game SP       (109.x UDP excluding bulk ports)"
         echo "  Q2-Q30/Q34-Q62: WRR AF41 per-user (eqos add rates=0, or eqos-dhcp.sh)"
         echo "  Q31/Q63 : Rate-limit WRR BE (all rate-limited devices share)"
         echo "            hw max_rate = max(all up) for Q31, max(all dl) for Q63"

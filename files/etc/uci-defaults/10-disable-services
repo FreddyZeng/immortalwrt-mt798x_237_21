@@ -1,7 +1,9 @@
 #!/bin/sh
 # /etc/uci-defaults/10-disable-services
-# 第一次启动时停止并禁止指定服务开机启动
+# 第一次启动时停止并禁止指定服务开机启动（带首启哨兵，保留配置升级不重复禁用）
 # 忽略所有错误，兼容服务未安装的情况
+
+[ "$(uci -q get system.@system[0].disabled_default_services_init)" = "1" ] && exit 0
 
 SERVICES="mwan3 mdns-repeater mwan3helper igmpproxy p910nd smcroute"
 
@@ -12,5 +14,8 @@ for s in $SERVICES; do
     # 禁止开机启动，忽略错误
     /etc/init.d/$s disable 2>/dev/null || true
 done
+
+uci -q set system.@system[0].disabled_default_services_init='1'
+uci -q commit system
 
 exit 0

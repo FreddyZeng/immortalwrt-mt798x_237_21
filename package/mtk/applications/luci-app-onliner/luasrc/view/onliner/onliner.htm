@@ -58,10 +58,16 @@ end
 					var tr = ls.rows[0].parentNode.insertRow(-1);
 						tr.className = 'cbi-section-table-row cbi-rowstyle-' + ((i % 2) + 1);
 
-					tr.insertCell(-1).innerHTML = info.onlines[i].hostname ? info.onlines[i].hostname : '?';
-					tr.insertCell(-1).innerHTML = info.onlines[i].ipaddr.split("/").join("<br>");
-					tr.insertCell(-1).innerHTML = info.onlines[i].macaddr;
-					tr.insertCell(-1).innerHTML = info.onlines[i].device;
+					tr.insertCell(-1).textContent = info.onlines[i].hostname ? info.onlines[i].hostname : '?';
+					var ipCell = tr.insertCell(-1);
+					var ips = String(info.onlines[i].ipaddr || '').split('/');
+					for (var j = 0; j < ips.length; j++) {
+						if (j > 0)
+							ipCell.appendChild(document.createElement('br'));
+						ipCell.appendChild(document.createTextNode(ips[j]));
+					}
+					tr.insertCell(-1).textContent = info.onlines[i].macaddr || '';
+					tr.insertCell(-1).textContent = info.onlines[i].device || '';
 				}
 
 				if( ls.rows.length == 1 )

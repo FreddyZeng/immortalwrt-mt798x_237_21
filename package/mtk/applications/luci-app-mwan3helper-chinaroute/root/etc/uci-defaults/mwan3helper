@@ -9,7 +9,11 @@ EOF
 
 rm -f /tmp/luci*
 
-/etc/init.d/mwan3helper stop
-/etc/init.d/mwan3helper disable
+if [ "$(uci -q get system.@system[0].mwan3helper_defaults_init)" != "1" ]; then
+	/etc/init.d/mwan3helper stop 2>/dev/null || true
+	/etc/init.d/mwan3helper disable 2>/dev/null || true
+	uci -q set system.@system[0].mwan3helper_defaults_init='1'
+	uci -q commit system
+fi
 
 exit 0

@@ -56,13 +56,16 @@ static void hnat_sma_build_entry(struct timer_list *t)
 
 void hnat_cache_ebl(int enable)
 {
+	unsigned long flags;
 	int i;
 
+	spin_lock_irqsave(&hnat_priv->cah_lock, flags);
 	for (i = 0; i < CFG_PPE_NUM; i++) {
 		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 1);
 		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_X_MODE, 0);
 		cr_set_field(hnat_priv->ppe_base[i] + PPE_CAH_CTRL, CAH_EN, enable);
 	}
+	spin_unlock_irqrestore(&hnat_priv->cah_lock, flags);
 }
 
 static void hnat_reset_timestamp(struct timer_list *t)
@@ -630,6 +633,7 @@ int hnat_warm_init(void)
 
 	unregister_netevent_notifier(&nf_hnat_netevent_nb);
 
+	spin_lock_bh(&hnat_priv->entry_lock);
 	for (ppe_id = 0; ppe_id < CFG_PPE_NUM; ppe_id++) {
 		foe_table_sz =
 			hnat_priv->foe_etry_num * sizeof(struct foe_entry);
@@ -651,6 +655,7 @@ int hnat_warm_init(void)
 
 		hnat_hw_init(ppe_id);
 	}
+	spin_unlock_bh(&hnat_priv->entry_lock);
 
 	set_gmac_ppe_fwd(0, 1);
 	set_gmac_ppe_fwd(1, 1);
@@ -682,6 +687,7 @@ static int hnat_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	spin_lock_init(&hnat_priv->entry_lock);
+	spin_lock_init(&hnat_priv->cah_lock);
 	hnat_priv->foe_etry_num = DEF_ETRY_NUM;
 
 	match = of_match_device(of_hnat_match, &pdev->dev);

@@ -45,7 +45,7 @@ define Package/$(PKG_NAME)/conffiles
 endef
 
 define Build/Prepare
-	unzip -q -d $(PKG_BUILD_DIR) $(DL_DIR)/AirConnect-$(PKG_VERSION).zip
+	unzip -oq -d $(PKG_BUILD_DIR) $(DL_DIR)/AirConnect-$(PKG_VERSION).zip
 endef
 
 define Build/Compile

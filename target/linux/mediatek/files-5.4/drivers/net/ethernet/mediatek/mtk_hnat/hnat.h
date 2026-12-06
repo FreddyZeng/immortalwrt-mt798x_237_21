@@ -699,7 +699,20 @@ struct mtk_hnat {
 	bool dscp_en;
 	bool macvlan_support;
 	spinlock_t		entry_lock;
+	spinlock_t		cah_lock;
 	u32			ipv4_rule_gen;
+	struct mtk_hnat_eqos_stats {
+		atomic64_t bind_vip_up_q0;
+		atomic64_t bind_vip_dn_q32;
+		atomic64_t bind_game_up_q1;
+		atomic64_t bind_game_dn_q33;
+		atomic64_t bind_wrr_up;
+		atomic64_t bind_wrr_dn;
+		atomic64_t bind_limited;
+		atomic64_t bind_fqos0_from_ext;
+		atomic64_t bind_non_vip_q0_prevented;
+		atomic64_t tproxy_evict;
+	} eqos_stats;
 };
 
 struct extdev_entry {

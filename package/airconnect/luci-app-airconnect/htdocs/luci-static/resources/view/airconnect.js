@@ -17,7 +17,11 @@ function getServiceStatus() {
 	return L.resolveDefault(callServiceList('airconnect'), {}).then(function (res) {
 		var isRunning = false;
 		try {
-			isRunning = res['airconnect']['instances']['airupnp']['running'] || res['airconnect']['instances']['aircast']['running'];
+			var instances = (res && res.airconnect && res.airconnect.instances) || {};
+			isRunning = Boolean(
+				(instances.airupnp && instances.airupnp.running) ||
+				(instances.aircast && instances.aircast.running)
+			);
 		} catch (e) { }
 		return isRunning;
 	});
@@ -48,7 +52,8 @@ return view.extend({
 			poll.add(function () {
 				return L.resolveDefault(getServiceStatus()).then(function (res) {
 					var view = document.getElementById('service_status');
-					view.innerHTML = renderStatus(res);
+					if (view)
+						view.innerHTML = renderStatus(res);
 				});
 			});
 

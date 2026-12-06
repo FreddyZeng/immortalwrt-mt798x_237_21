@@ -5,7 +5,7 @@
 cat <<-EOF > "/etc/config/turboacc"
 
 config turboacc 'global'
-	option set '0'
+	option set '1'
 
 config turboacc 'config'
 	option tcpcca 'cubic'

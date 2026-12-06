@@ -22,6 +22,152 @@ eqos_publish_ipv4_policy() {
 	dd if="$EQOS_STATE/ipv4-policy" of="$param" bs=4096 2>/dev/null
 }
 
+eqos_wan_devs() {
+	local iface dev
+	(
+		ip -4 route show default 2>/dev/null | awk '{for(i=1;i<NF;i++) if($i=="dev") print $(i+1)}'
+		for iface in wan wan6; do
+			dev="$(ubus call "network.interface.$iface" status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+			[ -n "$dev" ] && echo "$dev"
+		done
+		for iface in $(uci -q get eqos.config.interface 2>/dev/null | tr ',' ' '); do
+			dev="$(ubus call "network.interface.$iface" status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+			[ -n "$dev" ] && echo "$dev"
+		done
+	) | awk 'NF && $0 ~ /^[a-zA-Z0-9_.:-]+$/ && !seen[$0]++'
+}
+
+eqos_sync_vip_macs() {
+	local clients="${1:-/dev/null}" ipv6="${2:-0}"
+	local param="/sys/module/mtk_eqos_policy/parameters/vip_macs"
+	local leasefile neigh_file mac_file param_file mac
+	leasefile="$(uci -q get 'dhcp.@dnsmasq[0].leasefile' 2>/dev/null)"
+	[ -n "$leasefile" ] || leasefile=/tmp/dhcp.leases
+	[ -r "$leasefile" ] || leasefile=/dev/null
+
+	neigh_file="$EQOS_STATE/vip-neigh"
+	mac_file="$EQOS_STATE/vip-macs"
+	param_file="$EQOS_STATE/vip-macs-param"
+	ip neigh show 2>/dev/null > "$neigh_file" || : > "$neigh_file"
+
+	awk '
+		function valid_unicast_mac(m, c) {
+			m = tolower(m)
+			if (length(m) != 17) return 0
+			if (m !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) return 0
+			if (m == "00:00:00:00:00:00") return 0
+			c = substr(m, 2, 1)
+			if (c ~ /[13579bdf]/) return 0
+			return 1
+		}
+		function is_static_vip_ip(ip, p, n) {
+			n = split(ip, p, ".")
+			if (n != 4) return 0
+			if (p[1] != 192 || p[2] != 168) return 0
+			if (p[3] !~ /^[0-9]+$/ || p[4] !~ /^[0-9]+$/) return 0
+			if (p[3] + 0 < 110 || p[3] + 0 > 119) return 0
+			if (p[4] + 0 < 10 || p[4] + 0 > 39) return 0
+			return 1
+		}
+		function consider_ip_mac(ip, mac) {
+			mac = tolower(mac)
+			if (!valid_unicast_mac(mac)) return
+			if (limited_ip[ip] || limited_mac[mac]) return
+			if (vip_ip[ip] || is_static_vip_ip(ip)) {
+				vip_mac[mac] = 1
+			}
+		}
+		FILENAME == ARGV[1] {
+			ip = $1; kind = $4; mac = tolower($5)
+			if (kind == "limited") {
+				if (ip != "-") limited_ip[ip] = 1
+				if (valid_unicast_mac(mac)) limited_mac[mac] = 1
+			} else if (kind == "vip") {
+				if (ip != "-") vip_ip[ip] = 1
+				if (valid_unicast_mac(mac)) vip_mac[mac] = 1
+			}
+			next
+		}
+		FILENAME == ARGV[2] {
+			# /proc/net/arp: IP HWtype Flags HWaddr Mask Device
+			if (FNR == 1) next
+			if ($3 == "0x0") next
+			consider_ip_mac($1, $4)
+			next
+		}
+		FILENAME == ARGV[3] {
+			# ip neigh show: IP dev DEV lladdr MAC STATE
+			state = $NF
+			if (state == "FAILED" || state == "INCOMPLETE") next
+			mac = ""
+			for (i = 2; i < NF; i++) {
+				if ($i == "lladdr") { mac = $(i + 1); break }
+			}
+			if (mac != "") consider_ip_mac($1, mac)
+			next
+		}
+		FILENAME == ARGV[4] {
+			# dhcp.leases: expiry MAC IP hostname clientid
+			consider_ip_mac($3, $2)
+			next
+		}
+		END {
+			for (m in vip_mac) {
+				if (!limited_mac[m]) print m
+			}
+		}
+	' "$clients" \
+	  "$([ -r /proc/net/arp ] && echo /proc/net/arp || echo /dev/null)" \
+	  "$neigh_file" \
+	  "$leasefile" | sort -u | head -n 128 > "$mac_file" || return 1
+	rm -f "$neigh_file"
+
+	if [ -e "$param" ]; then
+		if [ -s "$mac_file" ]; then
+			awk 'BEGIN { sep = "" } { printf "%s%s", sep, $0; sep = "," } END { printf "\n" }' \
+				"$mac_file" > "$param_file" || return 1
+		else
+			echo > "$param_file" || return 1
+		fi
+		dd if="$param_file" of="$param" bs=4096 2>/dev/null || return 1
+		rm -f "$param_file"
+	fi
+
+	if [ "$ipv6" = 1 ]; then
+		if which ip6tables >/dev/null 2>&1; then
+			(
+				echo '*mangle'
+				echo ':eqos_vip - [0:0]'
+				echo '-F eqos_vip'
+				while read -r mac; do
+					[ -n "$mac" ] || continue
+					echo "-A eqos_vip -m mac --mac-source $mac -j MARK --set-xmark 0/0x3f"
+				done < "$mac_file"
+				echo 'COMMIT'
+			) | ip6tables-restore --wait=10 --noflush || return 1
+		fi
+		if which ebtables >/dev/null 2>&1; then
+			ebtables -t nat -N eqos_vip 2>/dev/null || true
+			ebtables -t nat -F eqos_vip || return 1
+			while read -r mac; do
+				[ -n "$mac" ] || continue
+				ebtables -t nat -A eqos_vip -p ipv6 -d "$mac" -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || return 1
+				ebtables -t nat -A eqos_vip -p ipv6 -d "$mac" -j mark --mark-or 32 --mark-target CONTINUE || return 1
+			done < "$mac_file"
+		fi
+	fi
+
+	log_debug "VIP MAC table synced (count=$(wc -l < "$mac_file"))"
+}
+
+eqos_clear_vip_macs() {
+	local param="/sys/module/mtk_eqos_policy/parameters/vip_macs"
+	rm -f "$EQOS_STATE/vip-macs" "$EQOS_STATE/vip-macs-param" "$EQOS_STATE/vip-neigh"
+	if [ -e "$param" ]; then
+		printf '\n' | dd of="$param" bs=4096 2>/dev/null || true
+	fi
+}
+
 eqos_lan_prefixes() {
 	ip -o -4 addr show dev br-lan scope global 2>/dev/null | awk '$3 == "inet" {print $4}'
 	# The static rules also apply to these subnets on other LAN devices.
@@ -60,8 +206,10 @@ eqos_rebind_ipv4() {
 }
 
 eqos_ipv4_rules() {
-	local clients="$1" smart="$2" enable="$3" effective="$EQOS_STATE/ipv4-clients"
-	local ip dl up mac binding kind mark hash jump=""
+	local clients="$1" smart="$2" enable="$3"
+	local exclude_ports="${4-443 80}"
+	local effective="$EQOS_STATE/ipv4-clients"
+	local ip dl up mac binding kind mark hash jump="" wdev port
 	# eqos previously replaced a prior row for the same IPv4 address.
 	# Render that same effective row in both the kernel and iptables.
 	awk '$1 != "-" { rows[$1]=$0; order[$1]=NR }
@@ -81,8 +229,16 @@ eqos_ipv4_rules() {
 		[ "$enable" = 1 ] || echo '-F eqos_dhcp'
 		[ -z "$jump" ] || echo "$jump"
 		if [ "$enable" = 1 ]; then
-			echo '-A eqos -i br-lan -j DSCP --set-dscp 2'
+			# 1. Default WRR fallback for ALL forwarded traffic so Guest/VLAN/VPN
+			# interfaces never leak DSCP=0 into VIP Q0.
+			echo '-A eqos -j DSCP --set-dscp 2'
 			echo '-A eqos -o br-lan -j DSCP --set-dscp 34'
+			for wdev in $(eqos_wan_devs); do
+				echo "-A eqos -i $wdev -j DSCP --set-dscp 34"
+				echo "-A eqos -o $wdev -j DSCP --set-dscp 2"
+			done
+
+			# 2. Per-device WRR slots (explicit regular + DHCP leases).
 			while read -r ip dl up kind mac binding; do
 				[ "$ip" != "-" ] && [ "$kind" = regular ] || continue
 				hash="$(printf '%s' "$ip" | md5sum | cut -c1-8)"
@@ -91,19 +247,36 @@ eqos_ipv4_rules() {
 				echo "-A eqos -d $ip/32 -j DSCP --set-dscp $((mark + 32))"
 			done < "$effective"
 			[ "$smart" != 1 ] || echo '-A eqos -j eqos_dhcp'
-			echo '-A eqos -p udp -m length --length :300 -s 192.168.109.0/24 -j DSCP --set-dscp 1'
-			echo '-A eqos -p udp -m length --length :300 -d 192.168.109.0/24 -j DSCP --set-dscp 33'
+
+			# 3. 109-subnet Game UDP (Plan B: deterministic HNAT Q1/Q33 without
+			# 5th-packet length trap; bulk QUIC/HTTP3 ports restored to WRR).
+			echo '-A eqos -s 192.168.109.0/24 -p udp -j DSCP --set-dscp 1'
+			echo '-A eqos -d 192.168.109.0/24 -p udp -j DSCP --set-dscp 33'
+			for port in $(printf '%s' "$exclude_ports" | tr ',' ' '); do
+				case "$port" in
+					""|*[!0-9]*) continue ;;
+				esac
+				[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+				echo "-A eqos -s 192.168.109.0/24 -p udp --dport $port -j DSCP --set-dscp 2"
+				echo "-A eqos -d 192.168.109.0/24 -p udp --sport $port -j DSCP --set-dscp 34"
+			done
+
+			# 4. Static VIP subnet range (192.168.{110-119}.{10-39}).
 			echo '-A eqos -s 192.168.0.0/16 -m u32 --u32 "0xc&0xff00=0x6e00:0x7700 && 0xc&0xff=0x0a:0x27" -j DSCP --set-dscp 0'
 			echo '-A eqos -d 192.168.0.0/16 -m u32 --u32 "0x10&0xff00=0x6e00:0x7700 && 0x10&0xff=0x0a:0x27" -j DSCP --set-dscp 32'
+
+			# 5. Explicit VIP (comment=vip / 64).
 			while read -r ip dl up kind mac binding; do
-				[ "$ip" != "-" ] || continue
-				case "$kind" in
-					vip) mark=0 ;;
-					limited) mark=31 ;;
-					*) continue ;;
-				esac
-				echo "-A eqos -s $ip/32 -j DSCP --set-dscp $mark"
-				echo "-A eqos -d $ip/32 -j DSCP --set-dscp $((mark + 32))"
+				[ "$ip" != "-" ] && [ "$kind" = vip ] || continue
+				echo "-A eqos -s $ip/32 -j DSCP --set-dscp 0"
+				echo "-A eqos -d $ip/32 -j DSCP --set-dscp 32"
+			done < "$effective"
+
+			# 6. Explicit rate-limited devices (overrides static VIP and 109).
+			while read -r ip dl up kind mac binding; do
+				[ "$ip" != "-" ] && [ "$kind" = limited ] || continue
+				echo "-A eqos -s $ip/32 -j DSCP --set-dscp 31"
+				echo "-A eqos -d $ip/32 -j DSCP --set-dscp 63"
 			done < "$effective"
 		fi
 		echo 'COMMIT'

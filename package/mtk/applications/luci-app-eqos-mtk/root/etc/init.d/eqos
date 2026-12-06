@@ -104,14 +104,17 @@ stop_locked() {
 		while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
 		ip6tables -t mangle -F eqos 2>/dev/null || true
 		ip6tables -t mangle -F eqos_dhcp 2>/dev/null || true
+		ip6tables -t mangle -F eqos_vip 2>/dev/null || true
 	fi
 	if which ebtables >/dev/null 2>&1; then
 		while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
 		ebtables -t nat -F eqos 2>/dev/null || true
 		ebtables -t nat -F eqos_dhcp 2>/dev/null || true
+		ebtables -t nat -F eqos_vip 2>/dev/null || true
 	fi
 	rm -f "$EQOS_STATE/active"
 	eqos stop || rc=1
+	eqos_clear_vip_macs
 	eqos_prepare_ipv4_policy /dev/null && eqos_publish_ipv4_policy || return 1
 	if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ "$wan_policy_changed" = 1 ]; then
 		affected="$(eqos_lan_prefixes)"
@@ -126,7 +129,7 @@ stop_locked() {
 }
 
 apply_locked() {
-	local enabled download upload interfaces ipv6 smarthqos i
+	local enabled download upload interfaces ipv6 smarthqos game_udp_exclude_ports i
 	local clients="$EQOS_STATE/clients-next" device_error=0
 	local ip dl up kind mac binding previous="$EQOS_STATE/clients"
 	local affected wan_policy_changed=0
@@ -144,6 +147,7 @@ apply_locked() {
 	config_get interfaces config interface
 	config_get_bool ipv6 config ipv6enabled 0
 	config_get_bool smarthqos config smarthqos 0
+	config_get game_udp_exclude_ports config game_udp_exclude_ports "443 80"
 
 	case "$download:$upload" in
 		*[!0-9:]*|:*|*:)
@@ -181,23 +185,43 @@ apply_locked() {
 
 	if which ip6tables >/dev/null 2>&1; then
 		ip6tables -t mangle -N eqos 2>/dev/null || true
+		ip6tables -t mangle -N eqos_dhcp 2>/dev/null || true
+		ip6tables -t mangle -N eqos_vip 2>/dev/null || true
 		while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
 		ip6tables -t mangle -F eqos 2>/dev/null || true
 		if [ "$ipv6" != 1 ]; then
 			ip6tables -t mangle -F eqos_dhcp 2>/dev/null || true
+			ip6tables -t mangle -F eqos_vip 2>/dev/null || true
 		fi
 	fi
 	if which ebtables >/dev/null 2>&1; then
 		ebtables -t nat -N eqos 2>/dev/null || true
+		ebtables -t nat -N eqos_dhcp 2>/dev/null || true
+		ebtables -t nat -N eqos_vip 2>/dev/null || true
 		while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
 		ebtables -t nat -F eqos 2>/dev/null || true
 		if [ "$ipv6" != 1 ]; then
 			ebtables -t nat -F eqos_dhcp 2>/dev/null || true
+			ebtables -t nat -F eqos_vip 2>/dev/null || true
 		fi
 	fi
 	if [ "$ipv6" = 1 ]; then
-		ebtables -t nat -A POSTROUTING -p ipv6 -j eqos || return 1
-		ip6tables -t mangle -A FORWARD -j eqos || return 1
+		if which ip6tables >/dev/null 2>&1; then
+			ip6tables -t mangle -A eqos -i br-lan -j DSCP --set-dscp 0 || return 1
+			ip6tables -t mangle -A eqos -o br-lan -j DSCP --set-dscp 0 || return 1
+			ip6tables -t mangle -A eqos -i br-lan -m mark --mark 0/0x3f -j MARK --set-xmark 2/0x3f || return 1
+			if [ "$smarthqos" = 1 ]; then
+				ip6tables -t mangle -A eqos -j eqos_dhcp || return 1
+			fi
+			ip6tables -t mangle -A FORWARD -j eqos || return 1
+		fi
+		if which ebtables >/dev/null 2>&1; then
+			ebtables -t nat -A eqos -p ipv6 --mark 0/0x3f -j mark --mark-or 34 --mark-target CONTINUE || return 1
+			if [ "$smarthqos" = 1 ]; then
+				ebtables -t nat -A eqos -p ipv6 -j eqos_dhcp || return 1
+			fi
+			ebtables -t nat -A POSTROUTING -p ipv6 -j eqos || return 1
+		fi
 	fi
 
 	if [ "$smarthqos" = 1 ]; then
@@ -217,20 +241,34 @@ apply_locked() {
 		done
 	fi
 
+	# Regular per-user devices run BEFORE eqos_vip.
 	while read -r ip dl up kind mac binding; do
+		[ "$kind" = regular ] || continue
 		[ "$ip" != "-" ] || ip=""
 		[ "$mac" != "-" ] || mac=""
 		eqos add "$ip" "$dl" "$up" "$kind" "$mac" "$ipv6" || return 1
 	done < "$clients"
 
 	if [ "$ipv6" = 1 ]; then
-		ip6tables -t mangle -A eqos -i br-lan -j DSCP --set-dscp 0 || return 1
-		ip6tables -t mangle -A eqos -o br-lan -j DSCP --set-dscp 0 || return 1
-		ip6tables -t mangle -A eqos -i br-lan -m mark --mark 0 -j MARK --set-mark 2 || return 1
-		ebtables -t nat -A eqos -p ipv6 --mark 0 -j mark --mark-set 34 || return 1
+		if which ip6tables >/dev/null 2>&1; then
+			ip6tables -t mangle -A eqos -j eqos_vip || return 1
+		fi
+		if which ebtables >/dev/null 2>&1; then
+			ebtables -t nat -A eqos -p ipv6 -j eqos_vip || return 1
+		fi
 	fi
-	eqos_ipv4_rules "$clients" "$smarthqos" 1 || return 1
+
+	# Explicitly rate-limited devices run AFTER eqos_vip (override static VIP).
+	while read -r ip dl up kind mac binding; do
+		[ "$kind" = limited ] || continue
+		[ "$ip" != "-" ] || ip=""
+		[ "$mac" != "-" ] || mac=""
+		eqos add "$ip" "$dl" "$up" "$kind" "$mac" "$ipv6" || return 1
+	done < "$clients"
+
+	eqos_ipv4_rules "$clients" "$smarthqos" 1 "$game_udp_exclude_ports" || return 1
 	eqos_publish_ipv4_policy || return 1
+	eqos_sync_vip_macs "$clients" "$ipv6" || return 1
 	echo 1 > /sys/kernel/debug/hnat/qos_toggle || return 1
 	if [ "$smarthqos" = 1 ]; then
 		eqos_dhcp_rules "$clients" "$ipv6" || return 1
@@ -284,9 +322,11 @@ dhcp_reconcile() {
 	local smarthqos ipv6 rc=0
 	eqos_lock || return 1
 	if [ -r "$EQOS_STATE/active" ] &&
-	   read -r smarthqos ipv6 < "$EQOS_STATE/active" && [ "$smarthqos" = 1 ]; then
-		eqos_dhcp_rules "$EQOS_STATE/clients" "$ipv6"
-		rc=$?
+	   read -r smarthqos ipv6 < "$EQOS_STATE/active"; then
+		eqos_sync_vip_macs "$EQOS_STATE/clients" "$ipv6" || rc=1
+		if [ "$smarthqos" = 1 ]; then
+			eqos_dhcp_rules "$EQOS_STATE/clients" "$ipv6" || rc=1
+		fi
 	fi
 	eqos_unlock
 	return "$rc"

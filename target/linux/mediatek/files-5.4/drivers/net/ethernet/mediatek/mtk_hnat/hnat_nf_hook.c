@@ -1471,10 +1471,42 @@ struct foe_entry ppe_fill_info_blk(struct ethhdr *eth, struct foe_entry entry,
 	return entry;
 }
 
+static inline bool hnat_egress_is_wan(const struct net_device *dev, u32 gmac)
+{
+	if (!dev)
+		return false;
+	if (dev == hnat_priv->g_wandev || !strcmp(dev->name, hnat_priv->wan))
+		return true;
+	if (IS_DSA_WAN(dev))
+		return true;
+	if (!IS_GMAC1_MODE && gmac == NR_GMAC2_PORT)
+		return true;
+	return false;
+}
+
+static inline void hnat_eqos_count_qid(u32 qid)
+{
+	if (qid == 0)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_vip_up_q0);
+	else if (qid == 1)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_game_up_q1);
+	else if (qid >= 2 && qid <= 30)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_wrr_up);
+	else if (qid == 31 || qid == 63)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_limited);
+	else if (qid == 32)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_vip_dn_q32);
+	else if (qid == 33)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_game_dn_q33);
+	else if (qid >= 34 && qid <= 62)
+		atomic64_inc(&hnat_priv->eqos_stats.bind_wrr_dn);
+}
+
 static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 				     const struct net_device *dev,
 				     struct foe_entry *foe,
-				     struct flow_offload_hw_path *hw_path)
+				     struct flow_offload_hw_path *hw_path,
+				     bool src_mac_vip)
 {
 	struct foe_entry entry = { 0 };
 	int whnat = IS_WHNAT(dev);
@@ -1906,14 +1938,36 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 	else
 		qid = 0;
 	if (IS_HQOS_MODE && hnat_priv->dscp_en) {
-		if (dscp >> 2)
+		bool wan_egress = hnat_egress_is_wan(dev, gmac);
+
+		if (dscp >> 2) {
 			qid = (dscp >> 2) & MTK_QDMA_TX_MASK;
-		else if (IS_IPV4_GRP(foe) &&
-			 mtk_eqos_ipv4_class(htonl(entry.ipv4_hnapt.sip)) == MTK_EQOS_VIP)
-			qid = 0;
+		} else if (IS_IPV4_GRP(foe)) {
+			if (mtk_eqos_ipv4_class(htonl(entry.ipv4_hnapt.sip)) ==
+			    MTK_EQOS_VIP) {
+				qid = 0;
+			} else {
+				qid = wan_egress ? 2 : 34;
+				atomic64_inc(&hnat_priv->eqos_stats.bind_non_vip_q0_prevented);
+			}
+		} else if (qid == 0) {
+			if (src_mac_vip) {
+				qid = 0;
+			} else if (!wan_egress && eth &&
+				   skb_mac_header_was_set(skb) &&
+				   skb_mac_header(skb) + ETH_HLEN <= skb_network_header(skb) &&
+				   mtk_eqos_mac_is_vip(eth->h_dest)) {
+				qid = 32;
+			} else {
+				qid = wan_egress ? 2 : 34;
+				atomic64_inc(&hnat_priv->eqos_stats.bind_non_vip_q0_prevented);
+			}
+		}
 	}
-		
+
 	if (IS_IPV4_GRP(foe)) {
+		u8 ecn = dscp & 0x03;
+
 		entry.ipv4_hnapt.iblk2.dp = gmac;
 		entry.ipv4_hnapt.iblk2.port_mg =
 			(hnat_priv->data->version == MTK_HNAT_V1) ? 0x3f : 0;
@@ -1939,104 +1993,53 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 			}
 
 			if (FROM_EXT(skb) || skb_hnat_sport(skb) == NR_QDMA_PORT ||
-			    (IS_PPPQ_MODE && !IS_DSA_LAN(dev) && !IS_DSA_WAN(dev)))
+			    (IS_PPPQ_MODE && !IS_DSA_LAN(dev) && !IS_DSA_WAN(dev))) {
 				entry.ipv4_hnapt.iblk2.fqos = 0;
-			else
+				if (FROM_EXT(skb)) {
+					atomic64_inc(&hnat_priv->eqos_stats.bind_fqos0_from_ext);
+					pr_debug_ratelimited(
+						"[HNAT-EXT] fqos=0 FROM_EXT qid=%u dev=%s foe=%u\n",
+						qid, dev->name,
+						skb_hnat_entry(skb));
+				}
+			} else {
 				entry.ipv4_hnapt.iblk2.fqos =
 					(!IS_PPPQ_MODE || (IS_PPPQ_MODE &&
 					 (IS_DSA_1G_LAN(dev) || IS_DSA_WAN(dev))));
+			}
 		} else {
 			entry.ipv4_hnapt.iblk2.fqos = 0;
 		}
 
-		/* [VIP-EGRESS-MARK] WAN egress DSCP re-marking for upload.
-		 * fqos==1 guards LAN→WAN direction only (FROM_EXT packets
-		 * already set fqos=0, so WAN→LAN downloads are never touched).
+		/* [EQOS-DSCP-CLEAN] Always re-mark internal QID DSCP on BOTH
+		 * upload (even when FROM_EXT forces fqos=0) and download,
+		 * preserving the low 2-bit ECN field so internal QIDs never
+		 * leak onto WAN or LAN wires.
 		 *
-		 * qid  0    : VIP device (all proto)        → EF   (DSCP 46, 0xB8)
-		 * qid  1    : 109 UDP≤300B gaming           → EF   (DSCP 46, 0xB8)
-		 * qid  2-30 : per-user hash WRR             → AF41 (DSCP 34, 0x88)
-		 * qid  31   : rate-limited device           → BE   (DSCP  0, 0x00)
+		 * qid  0 / 32   : VIP device                -> EF   (0xB8 | ecn)
+		 * qid  1 / 33   : 109 UDP gaming            -> EF   (0xB8 | ecn)
+		 * qid  2-30/34-62: per-user hash WRR        -> AF41 (0x88 | ecn)
+		 * qid  31 / 63  : rate-limited device       -> BE   (0x00 | ecn)
 		 */
-		if (IS_HQOS_MODE && hnat_priv->dscp_en &&
-		    entry.ipv4_hnapt.iblk2.fqos) {
+		if (IS_HQOS_MODE && hnat_priv->dscp_en) {
 			__be32 _sip = htonl(foe->ipv4_hnapt.sip);
 			__be32 _dip = htonl(foe->ipv4_hnapt.dip);
-			if (qid == 0) {
-				entry.ipv4_hnapt.iblk2.dscp = 0xB8; /* EF = 46<<2 */
-				pr_debug("[HNAT-WAN-UP] VIP-Q0 src=%pI4 dst=%pI4 udp=%u "
-					 "mark=0x%x→EF(0xB8) foe=%u\n",
-					 &_sip, &_dip, entry.ipv4_hnapt.bfib1.udp,
-					 skb->mark, skb_hnat_entry(skb));
-			} else if (qid == 1) {
-				entry.ipv4_hnapt.iblk2.dscp = 0xB8; /* EF = 46<<2 */
-				pr_debug("[HNAT-WAN-UP] 109-UDP-VIP-Q1 src=%pI4 dst=%pI4 "
-					 "mark=0x%x→EF(0xB8) foe=%u\n",
-					 &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			} else if (qid >= 2 && qid <= 30) {
-				entry.ipv4_hnapt.iblk2.dscp = 0x88; /* AF41 = 34<<2 */
-				pr_debug("[HNAT-WAN-UP] USER-WRR-Q%u src=%pI4 dst=%pI4 "
-					 "mark=0x%x→AF41(0x88) foe=%u\n",
-					 qid, &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			} else if (qid == 31) {
-				entry.ipv4_hnapt.iblk2.dscp = 0x00; /* BE = 0 */
-				pr_debug("[HNAT-WAN-UP] RATE-LIM-Q31 src=%pI4 dst=%pI4 "
-					 "mark=0x%x→BE(0x00) foe=%u\n",
-					 &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			} else {
-				pr_debug("[HNAT-WAN-UP] UNKNOWN-Q%u src=%pI4 dst=%pI4 "
-					 "mark=0x%x no-DSCP foe=%u\n",
-					 qid, &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			}
-		}
 
-		/* [LAN-EGRESS-MARK] LAN egress DSCP re-marking for download.
-		 * Applies when qid is in the download range (32-63), meaning
-		 * the device was managed by eqos and got a proper download qid.
-		 *
-		 * qid  32   : VIP device download           → EF   (DSCP 46, 0xB8)
-		 * qid  33   : 109 UDP≤300B gaming download  → EF   (DSCP 46, 0xB8)
-		 * qid  34-62: per-user hash WRR download    → AF41 (DSCP 34, 0x88)
-		 * qid  63   : rate-limited device download  → BE   (DSCP  0, 0x00)
-		 */
-		if (IS_HQOS_MODE && hnat_priv->dscp_en &&
-		    qid >= 32 && qid <= 63) {
-			__be32 _sip = htonl(foe->ipv4_hnapt.sip);
-			__be32 _dip = htonl(foe->ipv4_hnapt.dip);
-			if (qid == 32) {
-				entry.ipv4_hnapt.iblk2.dscp = 0xB8; /* EF = 46<<2 */
-				pr_debug("[HNAT-LAN-DN] VIP-Q32 src=%pI4 dst=%pI4 "
-					 "mark=0x%x→EF(0xB8) foe=%u\n",
-					 &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			} else if (qid == 33) {
-				entry.ipv4_hnapt.iblk2.dscp = 0xB8; /* EF = 46<<2 */
-				pr_debug("[HNAT-LAN-DN] 109-UDP-VIP-Q33 src=%pI4 dst=%pI4 "
-					 "mark=0x%x→EF(0xB8) foe=%u\n",
-					 &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			} else if (qid >= 34 && qid <= 62) {
-				entry.ipv4_hnapt.iblk2.dscp = 0x88; /* AF41 = 34<<2 */
-				pr_debug("[HNAT-LAN-DN] USER-WRR-Q%u src=%pI4 dst=%pI4 "
-					 "mark=0x%x→AF41(0x88) foe=%u\n",
-					 qid, &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
-			} else if (qid == 63) {
-				entry.ipv4_hnapt.iblk2.dscp = 0x00; /* BE = 0 */
-				pr_debug("[HNAT-LAN-DN] RATE-LIM-Q63 src=%pI4 dst=%pI4 "
-					 "mark=0x%x→BE(0x00) foe=%u\n",
-					 &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
+			hnat_eqos_count_qid(qid);
+			if (qid == 0 || qid == 1 || qid == 32 || qid == 33) {
+				entry.ipv4_hnapt.iblk2.dscp = 0xB8 | ecn;
+			} else if ((qid >= 2 && qid <= 30) ||
+				   (qid >= 34 && qid <= 62)) {
+				entry.ipv4_hnapt.iblk2.dscp = 0x88 | ecn;
 			} else {
-				pr_debug("[HNAT-LAN-DN] UNKNOWN-Q%u src=%pI4 dst=%pI4 "
-					 "mark=0x%x no-DSCP foe=%u\n",
-					 qid, &_sip, &_dip,
-					 skb->mark, skb_hnat_entry(skb));
+				entry.ipv4_hnapt.iblk2.dscp = 0x00 | ecn;
 			}
+			pr_debug("[HNAT-EQOS] qid=%u fqos=%u src=%pI4 dst=%pI4 "
+				 "udp=%u tos=0x%02x->0x%02x foe=%u\n",
+				 qid, entry.ipv4_hnapt.iblk2.fqos,
+				 &_sip, &_dip, entry.ipv4_hnapt.bfib1.udp,
+				 dscp, entry.ipv4_hnapt.iblk2.dscp,
+				 skb_hnat_entry(skb));
 		}
 	} else {
 		entry.ipv6_5t_route.iblk2.dp = gmac;
@@ -2063,18 +2066,27 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 			}
 
 			if (FROM_EXT(skb) ||
-			    (IS_PPPQ_MODE && !IS_DSA_LAN(dev) && !IS_DSA_WAN(dev)))
+			    (IS_PPPQ_MODE && !IS_DSA_LAN(dev) && !IS_DSA_WAN(dev))) {
 				entry.ipv6_5t_route.iblk2.fqos = 0;
-			else
+				if (FROM_EXT(skb)) {
+					atomic64_inc(&hnat_priv->eqos_stats.bind_fqos0_from_ext);
+					pr_debug_ratelimited(
+						"[HNAT-EXT-V6] fqos=0 FROM_EXT qid=%u dev=%s foe=%u\n",
+						qid, dev->name,
+						skb_hnat_entry(skb));
+				}
+			} else {
 				entry.ipv6_5t_route.iblk2.fqos =
 					(!IS_PPPQ_MODE || (IS_PPPQ_MODE &&
 					 (IS_DSA_1G_LAN(dev) || IS_DSA_WAN(dev))));
+			}
 		} else {
 			entry.ipv6_5t_route.iblk2.fqos = 0;
 		}
 
 		/* [IPv6 QID log] Log which queue this IPv6 flow is assigned to.
 		 * qid comes from skb->mark set by eqos/iptables before this hook.
+		 * IPv6 VIP        : Q0  (upload) / Q32 (download)
 		 * IPv6 default    : Q2  (upload) / Q34 (download)
 		 * IPv6 rate-limit : Q31 (upload) / Q63 (download)
 		 * fqos=0 means WAN→LAN download or external packet.
@@ -2086,6 +2098,8 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 			 */
 			struct in6_addr _sip6 = {}, _dip6 = {};
 			u8 _fqos;
+
+			hnat_eqos_count_qid(qid);
 
 			_sip6.in6_u.u6_addr32[0] = htonl(foe->ipv6_5t_route.ipv6_sip0);
 			_sip6.in6_u.u6_addr32[1] = htonl(foe->ipv6_5t_route.ipv6_sip1);
@@ -2587,20 +2601,29 @@ static unsigned int mtk_hnat_nf_post_routing(
 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
 
 	switch (skb_hnat_reason(skb)) {
-	case HIT_UNBIND_RATE_REACH:
+	case HIT_UNBIND_RATE_REACH: {
+		bool src_mac_vip;
+
 		if (entry_hnat_is_bound(entry))
 			break;
 
 		if (fn && !mtk_hnat_accel_type(skb))
 			break;
 
+		/* Snapshot ingress client source MAC before fn() rewrites L2. */
+		src_mac_vip = skb_mac_header_was_set(skb) &&
+			      skb_mac_header(skb) + ETH_HLEN <= skb_network_header(skb) &&
+			      mtk_eqos_mac_is_vip(eth_hdr(skb)->h_source);
+
 		if (fn && fn(skb, arp_dev, &hw_path))
 			break;
 		spin_lock_bh(&hnat_priv->entry_lock);
 		if (hnat_ipv4_policy_current(skb, entry))
-			skb_to_hnat_info(skb, out, entry, &hw_path);
+			skb_to_hnat_info(skb, out, entry, &hw_path,
+					 src_mac_vip);
 		spin_unlock_bh(&hnat_priv->entry_lock);
 		break;
+	}
 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
 		if (fn && !mtk_hnat_accel_type(skb))
 			break;
@@ -2895,6 +2918,7 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 	    hnat_ipv4_tuple_matches(entry, &tuple)) {
 		hnat_invalidate_bound(entry);
 		hnat_cache_ebl(1);
+		atomic64_inc(&hnat_priv->eqos_stats.tproxy_evict);
 		pr_debug("hnat: evicted a TPROXY binding (entry=%u)\n",
 			 skb_hnat_entry(skb));
 	}

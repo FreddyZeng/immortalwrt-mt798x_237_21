@@ -3,6 +3,7 @@ config eqos 'config'
 	option enabled      0
 	option download     100
 	option upload       20
+	option game_udp_exclude_ports '443 80'
 
 # Limiting the bandwidth of a single Device
 #config device
