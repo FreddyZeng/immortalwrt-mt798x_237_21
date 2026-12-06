@@ -74,13 +74,13 @@ mediatek_setup_macs()
 		lan_mac=$(macaddr_add "$label_mac" 1)
 		local b0dat="$(l1dat if2dat ra0)"
 		local b1dat="$(l1dat if2dat rax0)"
-		if [ -f ${b0dat} ] && ! grep -q "MacAddress=" ${b0dat}; then
-			local b0mac="$(macaddr_add $label_mac 2)"
-			echo "MacAddress=$b0mac" >> ${b0dat}
+		if [ -n "$label_mac" ] && [ -n "$b0dat" ] && [ -f "$b0dat" ] && ! grep -q "MacAddress=" "$b0dat"; then
+			local b0mac="$(macaddr_add "$label_mac" 2)"
+			[ -n "$b0mac" ] && echo "MacAddress=$b0mac" >> "$b0dat"
 		fi
-		if [ -f ${b1dat} ] && ! grep -q "MacAddress=" ${b1dat}; then
-			local b1mac="$(macaddr_add $label_mac 3)"
-			echo "MacAddress=$b1mac" >> ${b1dat}
+		if [ -n "$label_mac" ] && [ -n "$b1dat" ] && [ -f "$b1dat" ] && ! grep -q "MacAddress=" "$b1dat"; then
+			local b1mac="$(macaddr_add "$label_mac" 3)"
+			[ -n "$b1mac" ] && echo "MacAddress=$b1mac" >> "$b1dat"
 		fi
 		;;
 	jdcloud,re-cp-03)
@@ -94,13 +94,13 @@ mediatek_setup_macs()
 		wan_mac=$(macaddr_add "$lan_mac" 1)
 		local b0dat="$(l1dat if2dat ra0)"
 		local b1dat="$(l1dat if2dat rax0)"
-		if [ -f ${b0dat} ] && ! grep -q "MacAddress=" ${b0dat}; then
+		if [ -n "$lan_mac" ] && [ -n "$b0dat" ] && [ -f "$b0dat" ] && ! grep -q "MacAddress=" "$b0dat"; then
 			local b0mac="$lan_mac"
-			echo "MacAddress=$b0mac" >> ${b0dat}
+			echo "MacAddress=$b0mac" >> "$b0dat"
 		fi
-		if [ -f ${b1dat} ] && ! grep -q "MacAddress=" ${b1dat}; then
-			local b1mac="$(macaddr_add $lan_mac 2)"
-			echo "MacAddress=$b1mac" >> ${b1dat}
+		if [ -n "$lan_mac" ] && [ -n "$b1dat" ] && [ -f "$b1dat" ] && ! grep -q "MacAddress=" "$b1dat"; then
+			local b1mac="$(macaddr_add "$lan_mac" 2)"
+			[ -n "$b1mac" ] && echo "MacAddress=$b1mac" >> "$b1dat"
 		fi
 		;;
 	xiaomi,redmi-router-ax6000*)

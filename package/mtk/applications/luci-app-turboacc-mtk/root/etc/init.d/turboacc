@@ -22,15 +22,48 @@ nat_modes() {
 
 firewall_nat_applied() {
 	local expected actual
-	expected="$(fw3 -q -4 print)" || return 1
-	actual="$(iptables-save -t nat)" || return 1
-	[ "$(printf '%s\n' "$expected" | nat_modes)" = "$(printf '%s\n' "$actual" | nat_modes)" ]
+	expected="$(fw3 -q -4 print 9>&-)" || return 1
+	actual="$(iptables-save -t nat 9>&-)" || return 1
+	{
+		printf '%s\n' "$expected" | nat_modes
+		printf '%s\n' '---'
+		printf '%s\n' "$actual" | nat_modes
+	} | awk '
+		$0 == "---" { phase = 1; next }
+		!phase {
+			if (NF) {
+				exp_rule[$0] = 1
+				if ($2 == "FULLCONENAT" || $3 == "fullcone")
+					exp_fc[$0] = 1
+			}
+			next
+		}
+		NF {
+			act_rule[$0] = 1
+			if (($2 == "FULLCONENAT" || $3 == "fullcone") && !($0 in exp_fc))
+				bad = 1
+		}
+		END {
+			if (bad) exit 1
+			for (r in exp_rule)
+				if (!(r in act_rule)) exit 1
+			exit 0
+		}
+	'
 }
 
 start() (
+	local attempts=0
 	mkdir -p /var/lock /var/run
 	exec 9>/var/lock/turboacc_apply.lock
-	flock -x 9 || return 1
+	while ! flock -xn 9; do
+		attempts=$((attempts + 1))
+		if [ "$attempts" -ge 30 ]; then
+			logger -t turboacc "timed out waiting for /var/lock/turboacc_apply.lock"
+			return 1
+		fi
+		sleep 1
+	done
 
 	config_load "turboacc"
 
@@ -72,20 +105,22 @@ start() (
 		local fastpath_mh_eth_hnat
 		local hnat_path="/sys/kernel/debug/hnat"
 
-		config_get_bool "fastpath_mh_eth_hnat" "config" "fastpath_mh_eth_hnat" "1"
-		echo "$fastpath_mh_eth_hnat" > "$hnat_path/hook_toggle"
+		if [ -d "$hnat_path" ]; then
+			config_get_bool "fastpath_mh_eth_hnat" "config" "fastpath_mh_eth_hnat" "1"
+			echo "$fastpath_mh_eth_hnat" > "$hnat_path/hook_toggle"
 
-		if [ "$fastpath_mh_eth_hnat" -eq "1" ]; then
-			local fastpath_mh_eth_hnat_v6 fastpath_mh_eth_hnat_macvlan fastpath_mh_eth_hnat_bind_rate
+			if [ "$fastpath_mh_eth_hnat" -eq "1" ]; then
+				local fastpath_mh_eth_hnat_v6 fastpath_mh_eth_hnat_macvlan fastpath_mh_eth_hnat_bind_rate
 
-			config_get_bool "fastpath_mh_eth_hnat_v6" "config" "fastpath_mh_eth_hnat_v6" "1"
-			echo "8 $fastpath_mh_eth_hnat_v6" > "$hnat_path/hnat_setting"
+				config_get_bool "fastpath_mh_eth_hnat_v6" "config" "fastpath_mh_eth_hnat_v6" "1"
+				echo "8 $fastpath_mh_eth_hnat_v6" > "$hnat_path/hnat_setting"
 
-			config_get "fastpath_mh_eth_hnat_bind_rate" "config" "fastpath_mh_eth_hnat_bind_rate" "30"
-			echo "11 $fastpath_mh_eth_hnat_bind_rate" > "$hnat_path/hnat_setting"
+				config_get "fastpath_mh_eth_hnat_bind_rate" "config" "fastpath_mh_eth_hnat_bind_rate" "30"
+				echo "11 $fastpath_mh_eth_hnat_bind_rate" > "$hnat_path/hnat_setting"
 
-			config_get_bool "fastpath_mh_eth_hnat_macvlan" "config" "fastpath_mh_eth_hnat_macvlan" "0"
-			echo "12 $fastpath_mh_eth_hnat_macvlan" > "$hnat_path/hnat_setting"
+				config_get_bool "fastpath_mh_eth_hnat_macvlan" "config" "fastpath_mh_eth_hnat_macvlan" "0"
+				echo "12 $fastpath_mh_eth_hnat_macvlan" > "$hnat_path/hnat_setting"
+			fi
 		fi
 		;;
 	esac
@@ -100,12 +135,12 @@ start() (
 
 	local tcpcca
 	config_get "tcpcca" "config" "tcpcca" "cubic"
-	sysctl -w net.ipv4.tcp_congestion_control="$tcpcca" >"/dev/null"
+	sysctl -w net.ipv4.tcp_congestion_control="$tcpcca" >/dev/null 2>&1
 
 	if [ -f "$pending" ]; then
 		uci -q commit "firewall" || return 1
 		# fw3 can return success even when the NAT table commit fails.
-		if /etc/init.d/firewall reload >/dev/null 2>&1 && firewall_nat_applied; then
+		if /etc/init.d/firewall reload >/dev/null 2>&1 9>&- && firewall_nat_applied; then
 			rm -f "$pending"
 			logger -t turboacc "firewall applied (fullcone=$fullcone)"
 		else

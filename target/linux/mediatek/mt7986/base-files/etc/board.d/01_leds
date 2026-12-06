@@ -14,7 +14,8 @@ xiaomi,redmi-router-ax6000*)
 	ucidef_set_led_netdev "wan" "wan" "rgb:network" "eth1"
 	;;
 netcore,n60-pro)
-	ucidef_set_led_netdev "wan" "WAN" "blue:wan" "eth1" "link tx rx"
+	ucidef_set_led_netdev "wan" "WAN" "blue:wan" "wan" "link tx rx"
+	ucidef_set_led_netdev "wlan" "WLAN" "blue:wlan" "ra0" "link tx rx"
 	;;
 esac
 

@@ -4,7 +4,19 @@ mosdns_dns_port() {
 	port="$(uci -q get mosdns.config.listen_port)"
 	config="$(uci -q get mosdns.config.configfile)"
 	if [ -n "$config" ] && [ "$config" != "/var/etc/mosdns.json" ] && [ -r "$config" ]; then
-		custom_port="$(awk -F'[:\" ]+' '/^[[:space:]]+listen:/{for (i=2;i<=NF;i++) if ($i ~ /^[0-9]+$/ && $i > 0) {print $i; exit}}' "$config")"
+		custom_port="$(awk '
+			/^[[:space:]]+listen:/ {
+				line = $0
+				sub(/#.*/, "", line)
+				n = split(line, f, /[:"'\'' \t]+/)
+				for (i = n; i >= 2; i--) {
+					if (f[i] ~ /^[0-9]+$/ && f[i] > 0) {
+						print f[i]
+						exit
+					}
+				}
+			}
+		' "$config")"
 		[ -z "$custom_port" ] || port="$custom_port"
 	fi
 	[ -n "$port" ] || port=5335
@@ -22,6 +34,7 @@ mosdns_dns_ready() {
 
 mosdns_recover() (
 	# Reuse the inherited procd lock descriptor in the service's restart.
+	mkdir -p /var/lock
 	exec 1000>/var/lock/procd_mosdns.lock
 	flock -xn 1000 || return 0
 	[ "$(uci -q get mosdns.config.enabled)" = 1 ] || return 0

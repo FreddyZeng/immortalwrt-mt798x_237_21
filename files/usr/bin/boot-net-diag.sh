@@ -32,7 +32,7 @@ log_to() {
 collect_snapshot() {
 	local tag="${1:-manual}"
 	local out="${2:-$DIAG_LOG}"
-	local listen_port global_srv host cached_ip
+	local listen_port global_srv host cached_ip http_code
 
 	listen_port="$(mosdns_dns_port)"
 	global_srv="$(uci -q get shadowsocksr.@global[0].global_server)"
@@ -58,7 +58,7 @@ collect_snapshot() {
 		ubus call network.interface.wan status 2>/dev/null | grep -E '"up"|"l3_device"|"address"|"dns-server"|"uptime"' | head -n 20
 
 		echo "--- [3] MosDNS (enabled=$(uci -q get mosdns.config.enabled) port=${listen_port}) ---"
-		echo "pid: $(pgrep -x mosdns 2>/dev/null || echo NONE)"
+		echo "pid: $(pidof mosdns 2>/dev/null || echo NONE)"
 		echo "sockets:"
 		netstat -tulnp 2>/dev/null | grep -E "mosdns|:${listen_port} |:53 " || true
 		echo "geo files:"
@@ -70,7 +70,7 @@ collect_snapshot() {
 		nslookup www.google.com "127.0.0.1#${listen_port}" 2>&1 | head -n 8 || true
 
 		echo "--- [4] dnsmasq ---"
-		echo "pid: $(pgrep -x dnsmasq 2>/dev/null || echo NONE)"
+		echo "pid: $(pidof dnsmasq 2>/dev/null || echo NONE)"
 		uci -q show dhcp.@dnsmasq[0] 2>/dev/null | grep -E "server|noresolv|cachesize|rebind|resolvfile|confdir"
 		ls -lh /tmp/dnsmasq.d/ /tmp/dnsmasq.d/dnsmasq-ssrplus.d/ 2>/dev/null | head -n 25
 		echo "dns probe via dnsmasq (127.0.0.1):"
@@ -110,9 +110,19 @@ collect_snapshot() {
 		else
 			echo "ping 119.29.29.29: FAIL"
 		fi
-		if [ -x /usr/bin/ssr-check ]; then
-			/usr/bin/ssr-check www.baidu.com 80 4 1 >/dev/null 2>&1 && echo "ssr-check baidu: OK" || echo "ssr-check baidu: FAIL"
-			/usr/bin/ssr-check www.google.com 80 5 1 >/dev/null 2>&1 && echo "ssr-check google(proxy): OK" || echo "ssr-check google(proxy): FAIL"
+		if command -v curl >/dev/null 2>&1; then
+			http_code="$(curl -fsS -m 4 -o /dev/null -w '%{http_code}' http://www.baidu.com 2>/dev/null)" && \
+				echo "http baidu: OK (HTTP ${http_code})" || echo "http baidu: FAIL"
+		elif command -v uclient-fetch >/dev/null 2>&1; then
+			uclient-fetch -q -T 4 --spider http://www.baidu.com >/dev/null 2>&1 && \
+				echo "http baidu: OK" || echo "http baidu: FAIL"
+		fi
+		if [ -n "$global_srv" ] && [ "$global_srv" != "nil" ]; then
+			if ! ssr_proxy_output_active; then
+				echo "ssr-check google(proxy): SKIP (nat OUTPUT has no _SS_SPEC_RULE_)"
+			elif [ -x /usr/bin/ssr-check ]; then
+				/usr/bin/ssr-check www.google.com 80 5 1 >/dev/null 2>&1 && echo "ssr-check google(proxy): OK" || echo "ssr-check google(proxy): FAIL"
+			fi
 		fi
 
 		echo "--- [7] SQM / CAKE / TC ---"
@@ -131,28 +141,44 @@ collect_snapshot() {
 			if [ -r /sys/kernel/debug/hnat/hnat_stats ]; then
 				echo "hnat_stats:"
 				cat /sys/kernel/debug/hnat/hnat_stats 2>/dev/null
+			elif [ -r /sys/kernel/debug/hnat/all_entry ]; then
+				echo "hnat bound entries: $(awk '/BIND/{c++} END{print c+0}' /sys/kernel/debug/hnat/all_entry 2>/dev/null)"
 			else
-				echo "hnat bound entries: $(grep -c "BIND" /sys/kernel/debug/hnat/all_entry 2>/dev/null || echo '?')"
+				echo "hnat bound entries: ?"
 			fi
 		fi
 		echo "eqos enabled: $(uci -q get eqos.config.enabled)"
+		echo "iptables mangle FORWARD:"
+		iptables -w 5 -t mangle -S FORWARD 2>/dev/null | head -n 15
+		echo "iptables mangle eqos summary: $(iptables -w 5 -t mangle -S eqos 2>/dev/null | wc -l) lines"
+		iptables -w 5 -t mangle -S eqos 2>/dev/null | head -n 20
 		echo "dmesg network/hnat/cake/oom tail (20 lines):"
 		dmesg 2>/dev/null | grep -iE "hnat|tproxy|cake|bcm_nat|fullcone|oom|killed|segfault|xtables" | tail -n 20 || true
 		echo ""
 	} >> "$out" 2>&1
 }
 
+ssr_proxy_output_active() {
+	iptables -w 5 -t nat -S OUTPUT 2>/dev/null | grep -q "_SS_SPEC_RULE_"
+}
+
 persist_tail() {
 	local src="$1"
 	local dst="$2"
-	local tmp="${dst}.tmp"
-	# Keep last 48KB (fallback to 500 lines) to avoid flash bloat on embedded routers
-	(tail -c 49152 "$src" > "$tmp" 2>/dev/null || tail -n 500 "$src" > "$tmp" 2>/dev/null) && \
-		mv -f "$tmp" "$dst" 2>/dev/null || rm -f "$tmp"
+	local tmp="${dst}.tmp.$$"
+	local size
+	# Keep up to 48KB on clean line boundaries to avoid flash bloat or mid-line truncation
+	size="$(wc -c < "$src" 2>/dev/null || echo 0)"
+	if [ "$size" -le 49152 ]; then
+		cp -f "$src" "$tmp" 2>/dev/null
+	else
+		{ tail -c 49152 "$src" 2>/dev/null | sed '1d' > "$tmp" && [ -s "$tmp" ]; } ||
+			tail -n 500 "$src" > "$tmp" 2>/dev/null
+	fi && mv -f "$tmp" "$dst" 2>/dev/null || rm -f "$tmp"
 }
 
 check_and_self_heal() {
-	local mosdns_en global_srv wan_ok=0 mosdns_ok=1 ssr_ok=1
+	local mosdns_en global_srv wan_ok=0 mosdns_ok=1 ssr_ok=1 wait_i
 	mosdns_en="$(uci -q get mosdns.config.enabled)"
 	global_srv="$(uci -q get 'shadowsocksr.@global[0].global_server')"
 
@@ -167,7 +193,7 @@ check_and_self_heal() {
 	if [ -n "$global_srv" ] && [ "$global_srv" != "nil" ] && [ "$wan_ok" -eq 1 ]; then
 		if ! iptables -w 5 -t nat -S PREROUTING 2>/dev/null | grep -q "SS_SPEC_WAN_AC"; then
 			ssr_ok=0
-		elif [ -x /usr/bin/ssr-check ]; then
+		elif ssr_proxy_output_active && [ -x /usr/bin/ssr-check ]; then
 			if ! /usr/bin/ssr-check www.google.com 80 5 1 >/dev/null 2>&1; then
 				sleep 3
 				/usr/bin/ssr-check www.google.com 80 5 1 >/dev/null 2>&1 || ssr_ok=0
@@ -184,19 +210,30 @@ check_and_self_heal() {
 		persist_tail "$FAIL_LOG" "$PERSIST_FAIL_LOG"
 
 		if [ "$mosdns_ok" -eq 0 ]; then
-			mosdns_recover || log_to "$DIAG_LOG" "[boot-watch] MosDNS recovery failed"
+			mosdns_recover 9>&- || log_to "$DIAG_LOG" "[boot-watch] MosDNS recovery failed"
+			wait_i=0
+			while [ "$wait_i" -lt 5 ]; do
+				mosdns_dns_ready && break
+				wait_i=$((wait_i + 1))
+				sleep 1
+			done
 		fi
 		if [ "$ssr_ok" -eq 0 ]; then
-			/etc/init.d/shadowsocksr recover watchdog >/dev/null 2>&1 ||
+			/etc/init.d/shadowsocksr recover watchdog >/dev/null 2>&1 9>&- ||
 				log_to "$DIAG_LOG" "[boot-watch] SSR recovery deferred or failed"
 		fi
 		sleep 5
 		collect_snapshot "boot-after-heal" "$DIAG_LOG"
-		persist_tail "$DIAG_LOG" "$PERSIST_LOG"
 	fi
 }
 
 boot_watch() {
+	mkdir -p /var/lock 2>/dev/null
+	exec 9>/var/lock/boot_net_diag_watch.lock
+	flock -xn 9 || {
+		log_to "$DIAG_LOG" "[boot-watch] already running, skipping duplicate instance"
+		return 0
+	}
 	log_to "$DIAG_LOG" "[boot-watch] started (will capture +15s, +45s, +90s snapshots)"
 	sleep 15
 	collect_snapshot "boot+15s" "$DIAG_LOG"
@@ -208,8 +245,9 @@ boot_watch() {
 	sleep 45
 	collect_snapshot "boot+90s" "$DIAG_LOG"
 	check_and_self_heal
+	log_to "$DIAG_LOG" "[boot-watch] complete, persisting snapshot to $PERSIST_LOG"
 	persist_tail "$DIAG_LOG" "$PERSIST_LOG"
-	log_to "$DIAG_LOG" "[boot-watch] complete, persisted snapshot to $PERSIST_LOG"
+	exec 9>&-
 }
 
 dump_report() {

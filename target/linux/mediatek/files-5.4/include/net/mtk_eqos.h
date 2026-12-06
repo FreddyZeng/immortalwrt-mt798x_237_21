@@ -6,10 +6,10 @@
 #include <linux/rcupdate.h>
 
 enum mtk_eqos_traffic {
-	MTK_EQOS_NORMAL,
+	MTK_EQOS_NORMAL = 0,
+	MTK_EQOS_LIMITED,
 	MTK_EQOS_GAME,
 	MTK_EQOS_VIP,
-	MTK_EQOS_LIMITED,
 };
 
 struct mtk_eqos_policy;

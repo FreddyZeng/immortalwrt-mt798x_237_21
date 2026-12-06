@@ -100,6 +100,16 @@ stop_locked() {
 	local wan_policy_changed=0 affected rc=0
 	loadbalance "" /dev/null || rc=1
 	eqos_ipv4_rules /dev/null 0 0 || rc=1
+	if which ip6tables >/dev/null 2>&1; then
+		while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
+		ip6tables -t mangle -F eqos 2>/dev/null || true
+		ip6tables -t mangle -F eqos_dhcp 2>/dev/null || true
+	fi
+	if which ebtables >/dev/null 2>&1; then
+		while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
+		ebtables -t nat -F eqos 2>/dev/null || true
+		ebtables -t nat -F eqos_dhcp 2>/dev/null || true
+	fi
 	rm -f "$EQOS_STATE/active"
 	eqos stop || rc=1
 	eqos_prepare_ipv4_policy /dev/null && eqos_publish_ipv4_policy || return 1
@@ -123,7 +133,7 @@ apply_locked() {
 	config_load eqos
 	config_get_bool enabled config enabled 0
 	if [ "$enabled" != 1 ]; then
-		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ]; then
+		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ]; then
 			stop_locked
 		fi
 		return $?
@@ -135,24 +145,56 @@ apply_locked() {
 	config_get_bool ipv6 config ipv6enabled 0
 	config_get_bool smarthqos config smarthqos 0
 
+	case "$download:$upload" in
+		*[!0-9:]*|:*|*:)
+			log_boot_diag "invalid global bandwidth configuration (download=$download upload=$upload), keeping previous policy"
+			return 1
+			;;
+	esac
+
 	: > "$clients" || return 1
 	config_foreach parse_device device
 	if [ "$device_error" = 1 ]; then
 		log_boot_diag "invalid device configuration, keeping previous policy"
 		return 1
 	fi
+	awk '
+		$1 != "-" { rows[$1] = $0; order[$1] = NR; next }
+		$5 != "-" { mac_rows[$5] = $0; mac_order[$5] = NR }
+		END {
+			for (ip in rows) print order[ip], rows[ip]
+			for (m in mac_rows) print mac_order[m], mac_rows[m]
+		}
+	' "$clients" > "$clients.awk" &&
+		sort -n "$clients.awk" > "$clients.sorted" &&
+		cut -d' ' -f2- "$clients.sorted" > "$clients.dedup" &&
+		mv -f "$clients.dedup" "$clients" || {
+			rm -f "$clients.awk" "$clients.sorted" "$clients.dedup"
+			return 1
+		}
+	rm -f "$clients.awk" "$clients.sorted"
 	eqos_prepare_ipv4_policy "$clients" || return 1
 	loadbalance "$interfaces" "$clients" || return 1
 	: > "$EQOS_STATE/installing" || return 1
 	rm -f "$EQOS_STATE/active"
 	eqos start "$download" "$upload" || return 1
 
-	ip6tables -t mangle -N eqos 2>/dev/null || true
-	ebtables -t nat -N eqos 2>/dev/null || true
-	while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
-	while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
-	ip6tables -t mangle -F eqos
-	ebtables -t nat -F eqos
+	if which ip6tables >/dev/null 2>&1; then
+		ip6tables -t mangle -N eqos 2>/dev/null || true
+		while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
+		ip6tables -t mangle -F eqos 2>/dev/null || true
+		if [ "$ipv6" != 1 ]; then
+			ip6tables -t mangle -F eqos_dhcp 2>/dev/null || true
+		fi
+	fi
+	if which ebtables >/dev/null 2>&1; then
+		ebtables -t nat -N eqos 2>/dev/null || true
+		while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
+		ebtables -t nat -F eqos 2>/dev/null || true
+		if [ "$ipv6" != 1 ]; then
+			ebtables -t nat -F eqos_dhcp 2>/dev/null || true
+		fi
+	fi
 	if [ "$ipv6" = 1 ]; then
 		ebtables -t nat -A POSTROUTING -p ipv6 -j eqos || return 1
 		ip6tables -t mangle -A FORWARD -j eqos || return 1
@@ -184,7 +226,7 @@ apply_locked() {
 	if [ "$ipv6" = 1 ]; then
 		ip6tables -t mangle -A eqos -i br-lan -j DSCP --set-dscp 0 || return 1
 		ip6tables -t mangle -A eqos -o br-lan -j DSCP --set-dscp 0 || return 1
-		ip6tables -t mangle -A eqos -m mark --mark 0 -j MARK --set-mark 2 || return 1
+		ip6tables -t mangle -A eqos -i br-lan -m mark --mark 0 -j MARK --set-mark 2 || return 1
 		ebtables -t nat -A eqos -p ipv6 --mark 0 -j mark --mark-set 34 || return 1
 	fi
 	eqos_ipv4_rules "$clients" "$smarthqos" 1 || return 1

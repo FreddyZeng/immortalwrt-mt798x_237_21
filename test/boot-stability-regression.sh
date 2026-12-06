@@ -12,6 +12,7 @@ EQOS_INIT="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/eqos
 EQOS_BIN="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/usr/sbin/eqos"
 LOADBALANCE="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-wan.sh"
 DHCP_MARK="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-dhcp.sh"
+EQOS_POLICY="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/lib/functions/eqos-policy.sh"
 V2RAY_GEO_MK="$ROOT/package/v2ray-geodata/Makefile"
 BOOT_DIAG_SH="$ROOT/files/usr/bin/boot-net-diag.sh"
 BOOT_DIAG_INIT="$ROOT/files/etc/init.d/boot-net-diag"
@@ -27,6 +28,7 @@ MOSDNS_SH="$MOSDNS_FEED/mosdns/luci-app-mosdns/root/usr/share/mosdns/mosdns.sh"
 
 SSR_INIT="$SSR_FEED/applications/luci-app-ssr-plus/root/etc/init.d/shadowsocksr"
 SSR_RULES="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/bin/ssr-rules"
+SSR_MONITOR="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/bin/ssr-monitor"
 SSR_HOTPLUG="$SSR_FEED/applications/luci-app-ssr-plus/root/etc/hotplug.d/iface/99-shadowsocksr"
 SSR_GEN_LUA="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gen_config.lua"
 SSR_GFW="$SSR_FEED/applications/luci-app-ssr-plus/root/usr/share/shadowsocksr/gfw2ipset.sh"
@@ -47,7 +49,7 @@ absent() {
 }
 
 # 1. Shell syntax checks (POSIX ash compatible)
-for f in "$TURBOACC" "$EQOS_INIT" "$EQOS_BIN" "$DHCP_MARK" \
+for f in "$TURBOACC" "$EQOS_INIT" "$EQOS_BIN" "$DHCP_MARK" "$EQOS_POLICY" \
          "$BOOT_DIAG_SH" "$BOOT_DIAG_INIT" "$BOOT_DIAG_UCI" "$SSR_WATCHDOG"; do
 	sh -n "$f" || fail "syntax error in $f"
 done
@@ -62,12 +64,12 @@ sh -n "$LOADBALANCE" || fail "syntax error in $LOADBALANCE"
 contains 'IS_SPACE_AVAILABLE_HEAD(skb)' "$HNAT_HOOK" "HNAT tproxy hook must check headroom before reading/writing skb_hnat fields"
 contains 'skb_hnat_alg(skb) = 1;' "$HNAT_HOOK" "HNAT tproxy hook must set skb_hnat_alg=1"
 contains 'skb_hnat_ppe(skb) >= CFG_PPE_NUM' "$HNAT_HOOK" "HNAT tproxy hook must bounds-check ppe/entry"
-contains 'entry->bfib1.udp == (tuple->dst.protonum == IPPROTO_UDP)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must verify L4 protocol"
-contains 'hnat_ipv4_tuple_matches(entry, &tuple)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must only compare sport/dport on 5-tuple HNAPT entries"
+contains 'entry->bfib1.udp != (tuple->dst.protonum == IPPROTO_UDP)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must verify L4 protocol"
+contains 'hnat_ipv4_tuple_matches(entry, &tuple)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must match IPv4 tuple before evicting"
 contains 'spin_lock_bh(&hnat_priv->entry_lock);' "$HNAT_HOOK" "HNAT tproxy hook must lock entry_lock with _bh"
 
 # 4. Broadcom Fullcone NAT fixes
-contains 'u_int32_t newport, tmpport;' "$BCM_FC" "Broadcom Fullcone port loop must use u_int32_t to prevent u16 wrap infinite loop"
+contains 'u_int32_t newport, lo, hi, start;' "$BCM_FC" "Broadcom Fullcone port loop must use u_int32_t with wrap-around to prevent u16 wrap infinite loop"
 contains 'tuple.src.u3.ip != newsrc' "$BCM_FC" "Broadcom Fullcone must skip router-local outbound UDP"
 
 # 5. CAKE resolves the network namespace through the attached qdisc.
@@ -76,12 +78,19 @@ contains 'dev_net(qdisc_dev(sch))' "$CAKE_POLICY" "CAKE must derive the network 
 # 6. TurboACC boot firewall storm fix
 absent '/etc/init.d/firewall restart' "$TURBOACC" "turboacc must not unconditionally restart firewall at boot"
 contains 'firewall reload failed' "$TURBOACC" "turboacc must emit boot diagnostic log"
+contains 'flock -xn 9' "$TURBOACC" "turboacc must use bounded BusyBox-compatible flock -xn loop"
 
-# 7. EQOS lock & xtables -w wait (BusyBox 1.33.2 compatible flock -xn, no flock -w!)
+# 7. EQOS lock & xtables -w / --wait=10 (BusyBox 1.33.2 & iptables 1.8.7 compatible)
 contains 'command iptables -w 10' "$EQOS_INIT" "eqos init must wait on xtables lock"
 contains 'command ip6tables -w 10' "$EQOS_BIN" "eqos bin must wait on xtables lock"
-contains 'iptables-restore -w10' "$LOADBALANCE" "loadbalance must wait on xtables lock"
-contains 'iptables-restore -w10' "$DHCP_MARK" "dhcp_mark must wait on xtables lock"
+contains 'iptables-restore --wait=10 --noflush' "$LOADBALANCE" "loadbalance must wait on xtables lock using --wait=10"
+contains 'iptables-restore --wait=10 --noflush' "$DHCP_MARK" "dhcp_mark must wait on xtables lock using --wait=10"
+contains 'ip6tables-restore --wait=10 --noflush' "$DHCP_MARK" "dhcp_mark must wait on ip6tables xtables lock using --wait=10"
+contains 'iptables-restore --wait=10 --noflush' "$EQOS_POLICY" "eqos-policy must wait on xtables lock using --wait=10"
+absent 'iptables-restore -w10' "$LOADBALANCE" "loadbalance must NOT use invalid -w10 option on iptables 1.8.7"
+absent 'iptables-restore -w10' "$DHCP_MARK" "dhcp_mark must NOT use invalid -w10 option on iptables 1.8.7"
+absent 'ip6tables-restore -w10' "$DHCP_MARK" "dhcp_mark must NOT use invalid -w10 option on ip6tables 1.8.7"
+absent 'iptables-restore -w10' "$EQOS_POLICY" "eqos-policy must NOT use invalid -w10 option on iptables 1.8.7"
 contains 'EQOS_LOCK="/var/lock/eqos_init.lock"' "$EQOS_INIT" "eqos init must serialize with flock"
 contains 'flock -xn 8' "$EQOS_INIT" "eqos init must use BusyBox-compatible flock -xn loop"
 absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock -w"
@@ -107,7 +116,7 @@ if [ -f "$MOSDNS_INIT" ]; then
 fi
 
 if [ -f "$SSR_INIT" ]; then
-	for f in "$SSR_INIT" "$SSR_RULES" "$SSR_HOTPLUG" "$SSR_GFW"; do
+	for f in "$SSR_INIT" "$SSR_RULES" "$SSR_MONITOR" "$SSR_HOTPLUG" "$SSR_GFW"; do
 		sh -n "$f" || fail "syntax error in $f"
 	done
 	[ -x "$SSR_HOTPLUG" ] || fail "$SSR_HOTPLUG must be executable"
@@ -118,7 +127,8 @@ if [ -f "$SSR_INIT" ]; then
 	absent 'flock -w' "$SSR_RULES" "ssr-rules must NOT use unsupported BusyBox flock -w"
 	absent 'iptables-restore -w 10' "$SSR_RULES" "ssr-rules must NOT pass space-separated arg to iptables-restore -w on musl"
 	absent 'iptables-restore -w 10' "$SSR_INIT" "shadowsocksr must NOT pass space-separated arg to iptables-restore -w on musl"
-	contains 'iptables-restore -w10 -n' "$SSR_RULES" "ssr-rules must use musl-safe iptables-restore"
+	absent 'iptables-restore -w10' "$SSR_RULES" "ssr-rules must NOT use invalid -w10 option on iptables 1.8.7"
+	contains 'iptables-restore --wait=10 -n' "$SSR_RULES" "ssr-rules must use iptables 1.8.7-valid --wait=10 -n"
 	contains 'invalidate_ipv4' "$SSR_RULES" "SSR policy activation must refresh affected HNAT IPv4 bindings"
 	contains '1000>&-' "$SSR_INIT" "shadowsocksr must close lock FD 1000 before spawning daemons"
 	contains 'wait_for_wan_and_time' "$SSR_INIT" "shadowsocksr must wait for WAN/time at boot"

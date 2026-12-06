@@ -111,7 +111,7 @@
 &pio {
 	spi_flash_pins: spi-flash-pins-33-to-38 {
 		mux {
-			function = "spi";
+			function = "flash";
 			groups = "spi0", "spi0_wp_hold";
 		};
 		conf-pu {
@@ -162,7 +162,7 @@
 };
 
 &hnat {
-	mtketh-wan = "eth1";
+	mtketh-wan = "wan";
 	mtketh-lan = "lan";
 	mtketh-max-gmac = <2>;
 	status = "okay";

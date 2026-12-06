@@ -1,3 +1,5 @@
 #!/bin/sh
 
-startwapp.sh
+[ "$ACTION" = "ifup" ] && [ "$INTERFACE" = "lan" ] || exit 0
+
+/sbin/startwapp.sh

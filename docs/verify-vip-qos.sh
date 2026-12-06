@@ -99,6 +99,10 @@ fail() { echo "  ❌  $*"; FAIL=$((FAIL+1)); }
 info() { echo "  ℹ️   $*"; }
 sep()  { echo ""; echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"; }
 
+iptables() {
+    command iptables -w 10 "$@"
+}
+
 echo "╔════════════════════════════════════════════════╗"
 echo "║   QoS 深度验证 v3  (新布局: SP/WRR/EF/AF41)   ║"
 echo "╚════════════════════════════════════════════════╝"
@@ -159,13 +163,13 @@ if [ -f "$RL_MAX_FILE" ]; then
     RL_MAX_DL=${RL_MAX_DL:-0}; RL_MAX_UP=${RL_MAX_UP:-0}
     info "限速状态文件: max_dl=${RL_MAX_DL}kbps  max_up=${RL_MAX_UP}kbps"
 
-    # 读取 Q31 当前 max_rate（从 qdma_txq31 输出中提取 max rate enable/value）
-    Q31_VAL=$(cat "$QDMA/qdma_txq31" 2>/dev/null)
-    Q31_MAX_EN=$(echo "$Q31_VAL" | grep -i 'max' | grep -oE 'enable.*[01]' | grep -oE '[01]$' | head -1)
-    Q31_MAX_RATE=$(echo "$Q31_VAL" | grep -i 'max' | grep -oE 'rate.*[0-9]+' | grep -oE '[0-9]+$' | head -1)
-    Q63_VAL=$(cat "$QDMA/qdma_txq63" 2>/dev/null)
-    Q63_MAX_EN=$(echo "$Q63_VAL" | grep -i 'max' | grep -oE 'enable.*[01]' | grep -oE '[01]$' | head -1)
-    Q63_MAX_RATE=$(echo "$Q63_VAL" | grep -i 'max' | grep -oE 'rate.*[0-9]+' | grep -oE '[0-9]+$' | head -1)
+    # 读取 Q31/Q63 当前 max_rate（qdma_txq 表格行格式: "max <en> <rate> <weight>"）
+    Q31_MAX="$(awk '$1 == "max" { print $2, $3 }' "$QDMA/qdma_txq31" 2>/dev/null)"
+    Q31_MAX_EN=${Q31_MAX%% *}; Q31_MAX_EN=${Q31_MAX_EN:-0}
+    Q31_MAX_RATE=${Q31_MAX#* }; [ "$Q31_MAX_RATE" = "$Q31_MAX" ] && Q31_MAX_RATE=0
+    Q63_MAX="$(awk '$1 == "max" { print $2, $3 }' "$QDMA/qdma_txq63" 2>/dev/null)"
+    Q63_MAX_EN=${Q63_MAX%% *}; Q63_MAX_EN=${Q63_MAX_EN:-0}
+    Q63_MAX_RATE=${Q63_MAX#* }; [ "$Q63_MAX_RATE" = "$Q63_MAX" ] && Q63_MAX_RATE=0
 
     if [ "${RL_MAX_UP:-0}" -gt 0 ]; then
         if [ "${Q31_MAX_EN:-0}" = "1" ]; then
@@ -531,15 +535,19 @@ _ipt() {
     iptables -t mangle -L "$1" -n -v -x 2>/dev/null | \
         grep "$2" | awk '{s+=$1} END{print s+0}'
 }
-# eqos 上传：源IP=设备（$8非0.0.0.0/0），排除限速（DSCP 0x1f）
+# eqos + eqos_dhcp 上传 WRR 槽：DSCP 2-30 (0x02..0x1e)，排除默认 0.0.0.0/0、VIP(0x00)、游戏(0x01)、限速(0x1f)
 _eq_up() {
-    iptables -t mangle -L eqos -n -v -x 2>/dev/null | \
-        awk 'NR>2 && $8!="0.0.0.0/0" && !/DSCP set 0x1f/{s+=$1} END{print s+0}'
+    {
+        iptables -t mangle -L eqos -n -v -x 2>/dev/null
+        iptables -t mangle -L eqos_dhcp -n -v -x 2>/dev/null
+    } | awk '$1 ~ /^[0-9]+$/ && $8 != "0.0.0.0/0" && /DSCP set 0x(0[2-9a-f]|1[0-9a-e])($|[[:space:]])/ { s += $1 } END { print s + 0 }'
 }
-# eqos 下载：目的IP=设备（$9非0.0.0.0/0），排除限速（DSCP 0x3f）
+# eqos + eqos_dhcp 下载 WRR 槽：DSCP 34-62 (0x22..0x3e)，排除默认 0.0.0.0/0、VIP(0x20)、游戏(0x21)、限速(0x3f)
 _eq_dn() {
-    iptables -t mangle -L eqos -n -v -x 2>/dev/null | \
-        awk 'NR>2 && $9!="0.0.0.0/0" && !/DSCP set 0x3f/{s+=$1} END{print s+0}'
+    {
+        iptables -t mangle -L eqos -n -v -x 2>/dev/null
+        iptables -t mangle -L eqos_dhcp -n -v -x 2>/dev/null
+    } | awk '$1 ~ /^[0-9]+$/ && $9 != "0.0.0.0/0" && /DSCP set 0x(2[2-9a-f]|3[0-9a-e])($|[[:space:]])/ { s += $1 } END { print s + 0 }'
 }
 
 # 第一次采样

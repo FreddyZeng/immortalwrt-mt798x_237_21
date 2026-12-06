@@ -42,12 +42,15 @@ GEOSITE_URL:=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/dow
 
 define Build/Compile
 	( \
-		pushd $(PKG_BUILD_DIR) ; \
-		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOIP_URL) -o geoip.dat --progress-bar || exit 1 ; \
-		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOSITE_URL) -o geosite.dat --progress-bar || exit 1 ; \
-		[ "$$(curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOIP_URL).sha256sum | awk '{print $$1}')" != "$$(sha256sum geoip.dat | awk '{print $$1}')" ] && exit 1 ; \
-		[ "$$(curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOSITE_URL).sha256sum | awk '{print $$1}')" != "$$(sha256sum geosite.dat | awk '{print $$1}')" ] && exit 1 ; \
-		popd ; \
+		cd $(PKG_BUILD_DIR) && \
+		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOIP_URL) -o geoip.dat --progress-bar && \
+		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOSITE_URL) -o geosite.dat --progress-bar && \
+		exp="$$(curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOIP_URL).sha256sum | awk '{print $$1}')" && \
+		act="$$(sha256sum geoip.dat | awk '{print $$1}')" && \
+		[ -n "$$exp" ] && [ "$$exp" = "$$act" ] && \
+		exp="$$(curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOSITE_URL).sha256sum | awk '{print $$1}')" && \
+		act="$$(sha256sum geosite.dat | awk '{print $$1}')" && \
+		[ -n "$$exp" ] && [ "$$exp" = "$$act" ] || exit 1 ; \
 	)
 endef
 

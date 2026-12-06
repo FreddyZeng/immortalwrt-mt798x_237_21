@@ -1,25 +1,34 @@
-ra0_7981_channel="$(uci get wireless.MT7981_1_1.channel)"
-ra0_7986_channel="$(uci get wireless.MT7986_1_1.channel)"
-rax0_7981_channel="$(uci get wireless.MT7981_1_2.channel)"
-rax0_7986_channel="$(uci get wireless.MT7986_1_2.channel)"
-if [ "$ra0_7981_channel" -gt "0" ];then 
-    wappctrl ra0 mbo nebor_op_ch $ra0_7981_channel
-fi
-if [ "$ra0_7986_channel" -gt "0" ];then 
-    wappctrl ra0 mbo nebor_op_ch $ra0_7986_channel
-fi
-if [ "$rax0_7981_channel" -gt "0" ];then 
-    wappctrl rax0 mbo nebor_op_ch $rax0_7981_channel
-fi
-if [ "$rax0_7986_channel" -gt "0" ];then
-    wappctrl rax0 mbo nebor_op_ch $rax0_7986_channel
-fi
-bssid=$2
-array=(${bssid//\/ })
-for var in ${array[@]}
-        do
-        echo $var
-        wappctrl $1 mbo nebor_bssid $var
-        wappctrl $1 mbo add_test_nr $var
-        done
+#!/bin/sh
 
+is_pos_int() {
+	case "$1" in
+		''|*[!0-9]*) return 1 ;;
+		*) [ "$1" -gt 0 ] ;;
+	esac
+}
+
+ra0_7981_channel="$(uci -q get wireless.MT7981_1_1.channel)"
+ra0_7986_channel="$(uci -q get wireless.MT7986_1_1.channel)"
+rax0_7981_channel="$(uci -q get wireless.MT7981_1_2.channel)"
+rax0_7986_channel="$(uci -q get wireless.MT7986_1_2.channel)"
+
+if is_pos_int "$ra0_7981_channel"; then
+	wappctrl ra0 mbo nebor_op_ch "$ra0_7981_channel"
+fi
+if is_pos_int "$ra0_7986_channel"; then
+	wappctrl ra0 mbo nebor_op_ch "$ra0_7986_channel"
+fi
+if is_pos_int "$rax0_7981_channel"; then
+	wappctrl rax0 mbo nebor_op_ch "$rax0_7981_channel"
+fi
+if is_pos_int "$rax0_7986_channel"; then
+	wappctrl rax0 mbo nebor_op_ch "$rax0_7986_channel"
+fi
+
+[ -n "$1" ] && [ -n "$2" ] || exit 0
+for var in $(printf '%s' "$2" | tr '/,' '  '); do
+	[ -n "$var" ] || continue
+	echo "$var"
+	wappctrl "$1" mbo nebor_bssid "$var"
+	wappctrl "$1" mbo add_test_nr "$var"
+done

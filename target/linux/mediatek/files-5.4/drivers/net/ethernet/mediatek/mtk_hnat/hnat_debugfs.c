@@ -2440,7 +2440,7 @@ static ssize_t hnat_invalidate_ipv4_write(struct file *file,
 	}
 
 	cursor = strim(input);
-	token = strsep(&cursor, " \t");
+	token = strsep(&cursor, " \t\n");
 	if (!strcmp(token, "udp"))
 		udp = 1;
 	else if (!strcmp(token, "tcp"))

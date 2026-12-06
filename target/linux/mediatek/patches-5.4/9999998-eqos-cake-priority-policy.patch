@@ -13,15 +13,16 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
  obj-$(CONFIG_NET_SOCK_MSG) += skmsg.o
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -79,6 +79,7 @@
+@@ -79,6 +79,8 @@
  #include <net/netfilter/nf_conntrack.h>
  #include <net/netfilter/nf_conntrack_core.h>
  #include <net/netfilter/nf_conntrack_tuple.h>
-+#include <net/mtk_eqos.h>
  #endif
++
++#include <net/mtk_eqos.h>
  
  #define CAKE_SET_WAYS (8)
-@@ -1620,232 +1621,117 @@
+@@ -1620,232 +1622,139 @@
  	}
  }
  
@@ -142,17 +143,37 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 -					nf_ct_put(ct);
 -				}
 +	enum mtk_eqos_traffic traffic;
++	__be16 proto = skb->protocol;
++	int nhoff = skb_network_offset(skb);
++	unsigned int depth = VLAN_MAX_DEPTH;
 +	bool small_udp;
 +
-+	if (skb_protocol(skb, true) != htons(ETH_P_IP))
++	if (eth_type_vlan(proto)) {
++		if (skb_mac_header_was_set(skb))
++			nhoff = skb_mac_offset(skb) + ETH_HLEN;
++		if (nhoff < 0)
++			return MTK_EQOS_NORMAL;
++		while (eth_type_vlan(proto)) {
++			struct vlan_hdr vhdr, *vh;
++
++			vh = skb_header_pointer(skb, nhoff, sizeof(vhdr), &vhdr);
++			if (!vh || !--depth)
++				return MTK_EQOS_NORMAL;
++			proto = vh->h_vlan_encapsulated_proto;
++			nhoff += sizeof(vhdr);
++		}
++	} else if (nhoff < 0) {
++		return MTK_EQOS_NORMAL;
++	}
++	if (proto != htons(ETH_P_IP))
 +		return MTK_EQOS_NORMAL;
 +
-+	iph = skb_header_pointer(skb, skb_network_offset(skb), sizeof(header),
-+				 &header);
-+	if (!iph)
++	iph = skb_header_pointer(skb, nhoff, sizeof(header), &header);
++	if (!iph || iph->version != 4 || iph->ihl < 5)
 +		return MTK_EQOS_NORMAL;
 +
 +	small_udp = iph->protocol == IPPROTO_UDP && !skb_is_gso(skb) &&
++		    !(iph->frag_off & htons(IP_MF | IP_OFFSET)) &&
 +		    ntohs(iph->tot_len) <= 300;
 +	rcu_read_lock();
 +	policy = mtk_eqos_ipv4_policy();
@@ -168,11 +189,11 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 +		/* Ingress IFB sees the WAN tuple before PREROUTING. Recover
 +		 * an existing translation even when no CT is attached yet.
 +		 */
-+		if (!ct && traffic == MTK_EQOS_NORMAL) {
++		if (!ct && traffic != MTK_EQOS_VIP) {
 +			struct nf_conntrack_tuple tuple;
 +			struct net *net = dev_net(qdisc_dev(sch));
 +
-+			if (nf_ct_get_tuplepr(skb, skb_network_offset(skb),
++			if (nf_ct_get_tuplepr(skb, nhoff,
 +					      NFPROTO_IPV4, net, &tuple)) {
 +				hash = nf_conntrack_find_get(net, &nf_ct_zone_dflt,
 +							     &tuple);
@@ -291,13 +312,15 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 +	if (q->tin_mode == CAKE_DIFFSERV_BESTEFFORT)
 +		return &q->tins[0];
 +
-+	if (q->tin_mode == CAKE_DIFFSERV_DIFFSERV8) {
++	if (q->tin_cnt > 1) {
 +		enum mtk_eqos_traffic traffic = cake_ipv4_priority(sch, skb);
++		u32 highest = q->tin_order[q->tin_cnt - 1];
++		u32 second = q->tin_order[q->tin_cnt - 2];
 +
 +		if (traffic == MTK_EQOS_VIP)
-+			return &q->tins[7];
++			return &q->tins[highest];
 +		if (traffic == MTK_EQOS_GAME)
-+			return &q->tins[6];
++			return &q->tins[q->tin_cnt > 2 ? second : highest];
 +	}
 +
  	mark = (skb->mark & q->fwmark_mask) >> q->fwmark_shft;
@@ -349,12 +372,12 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
 -		if (unlikely(tin >= q->tin_cnt))
 -			tin = 0;
 -	}
-+	if (q->tin_mode == CAKE_DIFFSERV_DIFFSERV8 && tin == 7)
-+		tin = 6;
++	if (q->tin_cnt > 1 && tin == q->tin_order[q->tin_cnt - 1])
++		tin = q->tin_order[q->tin_cnt - 2];
  
  	return &q->tins[tin];
  }
-@@ -2532,18 +2418,18 @@
+@@ -2532,18 +2441,18 @@
  		if (i > 5) {
  			if (i == 7) {
  				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
@@ -377,7 +400,7 @@ net: preserve CAKE mode controls and share EQOS IPv4 priority
  			}
  		}
  
-@@ -2645,18 +2531,18 @@
+@@ -2645,18 +2554,18 @@
  		if (i > 5) {
  			if (i == 7) {
  				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),

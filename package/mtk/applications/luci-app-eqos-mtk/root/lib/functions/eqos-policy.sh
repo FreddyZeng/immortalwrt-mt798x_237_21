@@ -7,8 +7,9 @@ eqos_prepare_ipv4_policy() {
 			if (kind[ip]=="limited") print "l:" ip
 		} }
 	' "$1" > "$EQOS_STATE/ipv4-policy" || return 1
-	if [ "$(wc -c < "$EQOS_STATE/ipv4-policy")" -ge 4096 ]; then
-		log_debug "IPv4 priority policy exceeds the kernel parameter size"
+	if [ "$(wc -l < "$EQOS_STATE/ipv4-policy")" -gt 256 ] ||
+	   [ "$(wc -c < "$EQOS_STATE/ipv4-policy")" -ge 4096 ]; then
+		log_debug "IPv4 priority policy exceeds the kernel parameter limit"
 		return 1
 	fi
 }
@@ -77,6 +78,7 @@ eqos_ipv4_rules() {
 		echo ':eqos - [0:0]'
 		echo ':eqos_dhcp - [0:0]'
 		echo '-F eqos'
+		[ "$enable" = 1 ] || echo '-F eqos_dhcp'
 		[ -z "$jump" ] || echo "$jump"
 		if [ "$enable" = 1 ]; then
 			echo '-A eqos -i br-lan -j DSCP --set-dscp 2'
@@ -105,5 +107,5 @@ eqos_ipv4_rules() {
 			done < "$effective"
 		fi
 		echo 'COMMIT'
-	) | iptables-restore -w10 --noflush
+	) | iptables-restore --wait=10 --noflush
 }

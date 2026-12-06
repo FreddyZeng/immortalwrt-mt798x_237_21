@@ -57,17 +57,17 @@ return view.extend({
 		o = s.option(form.Flag, 'enabled', _('Enable'));
 		o.default = o.enabled;
 		
+		var hosts = data[1]?.hosts || {};
 		o = s.option(form.Value, 'ip', _('IPV4 address'));
 		o.datatype = 'ip4addr';
-		for (var i of Object.entries(data[1]?.hosts))
-			for (var v in i[1].ipaddrs)
+		for (var i of Object.entries(hosts))
+			for (var v in (i[1]?.ipaddrs || {}))
 				if (i[1].ipaddrs[v]) {
 					var ip_addr = i[1].ipaddrs[v], ip_host = i[1].name;
 					o.value(ip_addr, ip_host ? String.format('%s (%s)', ip_host, ip_addr) : ip_addr)
 				}
 		o.rmempty = true;
 		
-		var hosts = data[1]?.hosts;
 		o = s.option(form.Value, 'mac', _('IPV6 host'));
 		o.datatype = 'macaddr';
 		Object.keys(hosts).forEach(function(mac) {

@@ -10,7 +10,7 @@
  
  struct masq_dev_work {
  	struct work_struct work;
-@@ -23,6 +26,129 @@ static DEFINE_MUTEX(masq_mutex);
+@@ -23,6 +26,136 @@ static DEFINE_MUTEX(masq_mutex);
  static unsigned int masq_refcnt __read_mostly;
  static atomic_t masq_worker_count __read_mostly;
  
@@ -111,7 +111,8 @@
 +}
 +
 +/****************************************************************************/
-+static inline struct nf_conntrack_expect *find_fullcone_exp(struct nf_conn *ct)
++static inline struct nf_conntrack_expect *
++find_fullcone_exp(struct nf_conn *ct, __be32 newsrc)
 +{
 +       struct nf_conntrack_tuple * tp =
 +               &ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple;
@@ -122,16 +123,22 @@
 +       rcu_read_lock();
 +       for (h = 0; h < nf_ct_expect_hsize; h++) {
 +               hlist_for_each_entry_rcu(i, &nf_ct_expect_hash[h], hnode) {
-+                       if (nf_inet_addr_cmp(&i->saved_addr, &tp->src.u3) &&
++                       if (i->master &&
++                           net_eq(nf_ct_net(i->master), nf_ct_net(ct)) &&
++                           nf_ct_zone_equal_any(i->master, nf_ct_zone(ct)) &&
++                           i->tuple.src.l3num == AF_INET &&
++                           i->tuple.dst.u3.ip == newsrc &&
++                           nf_inet_addr_cmp(&i->saved_addr, &tp->src.u3) &&
 +                           i->saved_proto.all == tp->src.u.all &&
 +                           i->tuple.dst.protonum == tp->dst.protonum &&
 +                           i->tuple.src.u3.ip == 0 &&
 +                           i->tuple.src.u.udp.port == 0) {
 +                               exp = i;
-+                               break;
++                               goto found;
 +                       }
 +               }
 +       }
++found:
 +       rcu_read_unlock();
 +
 +       return exp;
@@ -140,7 +147,7 @@
  unsigned int
  nf_nat_masquerade_ipv4(struct sk_buff *skb, unsigned int hooknum,
  		       const struct nf_nat_range2 *range,
-@@ -60,6 +186,74 @@ nf_nat_masquerade_ipv4(struct sk_buff *s
+@@ -60,6 +193,94 @@ nf_nat_masquerade_ipv4(struct sk_buff *s
  	if (nat)
  		nat->masq_index = out->ifindex;
  
@@ -149,26 +156,28 @@
 +*/
 +#define CHECK_PORT_PARITY(a, b) ((a%2)==(b%2))
 +       if (range->min_addr.ip != 0 /* nat_mode == full cone */
-+           && (nfct_help(ct) == NULL || nfct_help(ct)->helper == NULL)
++           && (nfct_help(ct) == NULL || rcu_access_pointer(nfct_help(ct)->helper) == NULL)
 +           && nf_ct_protonum(ct) == IPPROTO_UDP
 +           && ct->tuplehash[IP_CT_DIR_ORIGINAL].tuple.src.u3.ip != newsrc) {
 +               unsigned int ret;
 +               u_int16_t minport;
 +               u_int16_t maxport;
 +               struct nf_conntrack_expect *exp;
++               bool found_port = false;
 +
 +               pr_debug("bcm_nat: need full cone NAT\n");
 +
 +               /* Choose port */
 +               spin_lock_bh(&nf_conntrack_expect_lock);
 +               /* Look for existing expectation */
-+               exp = find_fullcone_exp(ct);
++               exp = find_fullcone_exp(ct, newsrc);
 +               if (exp) {
 +                       minport = maxport = exp->tuple.dst.u.udp.port;
++                       found_port = true;
 +                       pr_debug("bcm_nat: existing mapped port = %hu\n",
 +                                ntohs(minport));
 +               } else { /* no previous expect */
-+                       u_int32_t newport, tmpport;
++                       u_int32_t newport, lo, hi, start;
 +                       u_int16_t orgport;
 +
 +                       minport = range->min_proto.all == 0?
@@ -176,53 +185,63 @@
 +                               u.udp.port : range->min_proto.all;
 +                       maxport = range->max_proto.all == 0?
 +                               htons(65535) : range->max_proto.all;
-+                        orgport = ntohs(minport);
-+                       for (newport = ntohs(minport),tmpport = ntohs(maxport);
-+                            newport <= tmpport; newport++) {
++                       orgport = ntohs(minport);
++                       lo = range->min_proto.all == 0 ? 1024 : ntohs(range->min_proto.all);
++                       hi = ntohs(maxport);
++                       start = orgport;
++                       if (!start || start > hi)
++                               start = lo;
++
++                       for (newport = start; newport <= hi; newport++) {
 +                               if (CHECK_PORT_PARITY(orgport, newport) && !find_exp(newsrc, htons(newport), ct)) {
-+                                        pr_debug("bcm_nat: new mapped port = "
++                                       pr_debug("bcm_nat: new mapped port = "
 +                                                "%u\n", newport);
 +                                       minport = maxport = htons(newport);
++                                       found_port = true;
 +                                       break;
++                               }
++                       }
++                       if (!found_port && start > lo) {
++                               for (newport = lo; newport < start; newport++) {
++                                       if (CHECK_PORT_PARITY(orgport, newport) && !find_exp(newsrc, htons(newport), ct)) {
++                                               pr_debug("bcm_nat: new mapped port = "
++                                                        "%u\n", newport);
++                                               minport = maxport = htons(newport);
++                                               found_port = true;
++                                               break;
++                                       }
 +                               }
 +                       }
 +               }
 +               spin_unlock_bh(&nf_conntrack_expect_lock);
 +
++               if (found_port) {
++                       memset(&newrange.min_addr, 0, sizeof(newrange.min_addr));
++                       memset(&newrange.max_addr, 0, sizeof(newrange.max_addr));
 +
-+       memset(&newrange.min_addr, 0, sizeof(newrange.min_addr));
-+       memset(&newrange.max_addr, 0, sizeof(newrange.max_addr));
++                       newrange.flags = range->flags | NF_NAT_RANGE_MAP_IPS |
++                               NF_NAT_RANGE_PROTO_SPECIFIED;
++                       newrange.max_addr.ip = newrange.min_addr.ip = newsrc;
++                       newrange.min_proto.udp.port = newrange.max_proto.udp.port = minport;
 +
-+               newrange.flags = range->flags | NF_NAT_RANGE_MAP_IPS |
-+                       NF_NAT_RANGE_PROTO_SPECIFIED;
-+               newrange.max_addr.ip = newrange.min_addr.ip = newsrc;
-+               newrange.min_proto.udp.port = newrange.max_proto.udp.port = minport;
-+
-+               /* Set ct helper */
-+               ret = nf_nat_setup_info(ct, &newrange, NF_NAT_MANIP_SRC);
-+               if (ret == NF_ACCEPT) {
-+                       struct nf_conn_help *help = nfct_help(ct);
-+                       if (help == NULL)
-+                               help = nf_ct_helper_ext_add(ct, GFP_ATOMIC);
-+                       if (help != NULL) {
-+                               help->helper = &nf_conntrack_helper_bcm_nat;
-+                               pr_debug("bcm_nat: helper set\n");
++                       /* Set ct helper */
++                       ret = nf_nat_setup_info(ct, &newrange, NF_NAT_MANIP_SRC);
++                       if (ret == NF_ACCEPT) {
++                               struct nf_conn_help *help = nfct_help(ct);
++                               if (help == NULL)
++                                       help = nf_ct_helper_ext_add(ct, GFP_ATOMIC);
++                               if (help != NULL) {
++                                       rcu_assign_pointer(help->helper, &nf_conntrack_helper_bcm_nat);
++                                       pr_debug("bcm_nat: helper set\n");
++                               }
 +                       }
++                       return ret;
 +               }
-+               return ret;
 +       }
 +
  	/* Transfer from original range. */
  	memset(&newrange.min_addr, 0, sizeof(newrange.min_addr));
  	memset(&newrange.max_addr, 0, sizeof(newrange.max_addr));
-@@ -347,6 +541,7 @@ EXPORT_SYMBOL_GPL(nf_nat_masquerade_inet
- 
- void nf_nat_masquerade_inet_unregister_notifiers(void)
- {
-+       nf_conntrack_helper_unregister(&nf_conntrack_helper_bcm_nat);
- 	mutex_lock(&masq_mutex);
- 	/* check if the notifiers still have clients */
- 	if (--masq_refcnt > 0)
 --- a/net/netfilter/xt_MASQUERADE.c
 +++ b/net/netfilter/xt_MASQUERADE.c
 @@ -42,6 +42,9 @@ masquerade_tg(struct sk_buff *skb, const

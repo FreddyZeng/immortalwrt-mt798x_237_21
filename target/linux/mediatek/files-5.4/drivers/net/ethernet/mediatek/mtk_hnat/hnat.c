@@ -386,8 +386,6 @@ static int hnat_hw_init(u32 ppe_id)
 	hnat_priv->g_wandev = dev_get_by_name(&init_net, hnat_priv->wan);
 
 	dev_info(hnat_priv->dev, "PPE%d hwnat start\n", ppe_id);
-	
-	spin_lock_init(&hnat_priv->entry_lock);
 
 	return 0;
 }
@@ -683,6 +681,7 @@ static int hnat_probe(struct platform_device *pdev)
 	if (!hnat_priv)
 		return -ENOMEM;
 
+	spin_lock_init(&hnat_priv->entry_lock);
 	hnat_priv->foe_etry_num = DEF_ETRY_NUM;
 
 	match = of_match_device(of_hnat_match, &pdev->dev);
@@ -837,10 +836,13 @@ static int hnat_probe(struct platform_device *pdev)
 	return 0;
 
 err_out:
+	hnat_deinit_debugfs(hnat_priv);
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_stop(i);
+	goto err_ext;
 err_out1:
 	hnat_deinit_debugfs(hnat_priv);
+err_ext:
 	for (i = 0; i < MAX_EXT_DEVS && hnat_priv->ext_if[i]; i++) {
 		ext_entry = hnat_priv->ext_if[i];
 		ext_if_del(ext_entry);
@@ -861,10 +863,10 @@ static int hnat_remove(struct platform_device *pdev)
 	if (hnat_priv->data->mcast)
 		hnat_mcast_disable();
 
+	hnat_deinit_debugfs(hnat_priv);
 	for (i = 0; i < CFG_PPE_NUM; i++)
 		hnat_stop(i);
 
-	hnat_deinit_debugfs(hnat_priv);
 	hnat_release_netdev();
 	del_timer_sync(&hnat_priv->hnat_sma_build_entry_timer);
 	if (hnat_priv->data->version == MTK_HNAT_V3)

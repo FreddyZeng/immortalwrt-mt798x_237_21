@@ -85,8 +85,9 @@ ip6tables() {
 # Returns hash slot 2-30 (29 per-user slots)
 generate_index() {
     local input="$1"
-    local hash_value=$(echo -n "$input" | md5sum | cut -d' ' -f1)
-    local decimal_value=$((0x${hash_value:0:8}))
+    local hash_value
+    hash_value=$(printf '%s' "$input" | md5sum | cut -c1-8)
+    local decimal_value=$((0x${hash_value}))
     local index=$((decimal_value % 29 + 2))
     echo $index
 }
@@ -144,11 +145,17 @@ cleanup_ipv6_mac_rules() {
 }
 
 stop_queues() {
-    while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
-    while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
+    if which ip6tables >/dev/null 2>&1; then
+        while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
+    fi
+    if which ebtables >/dev/null 2>&1; then
+        while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
+    fi
     local rc=0
     echo 0 > /sys/kernel/debug/hnat/qos_toggle || rc=1
-    sed -i '/\/etc\/init.d\/eqos start/d' /etc/firewall.user
+    if grep -qF "/etc/init.d/eqos start" /etc/firewall.user 2>/dev/null; then
+        sed -i '/\/etc\/init.d\/eqos start/d' /etc/firewall.user
+    fi
     echo "10 0" > /sys/kernel/debug/hnat/hnat_setting || rc=1
     echo "11 30" > /sys/kernel/debug/hnat/hnat_setting || rc=1
     for i in $(seq 0 31); do
@@ -216,9 +223,17 @@ case "$1" in
         rm -f "$rl_max_file"
         start_queues || exit 1
         # sch2: WRR for upload  (Q2-Q30 per-user, Q31 rate-limited WRR BE)
-        echo 1 wrr $(($3*1000)) > /sys/kernel/debug/hnat/qdma_sch2 || exit 1
+        if [ "${3:-0}" -gt 0 ]; then
+            echo 1 wrr $((${3}*1000)) > /sys/kernel/debug/hnat/qdma_sch2 || exit 1
+        else
+            echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch2 || exit 1
+        fi
         # sch3: WRR for download (Q34-Q62 per-user, Q63 rate-limited WRR BE)
-        echo 1 wrr $(($2*1000)) > /sys/kernel/debug/hnat/qdma_sch3
+        if [ "${2:-0}" -gt 0 ]; then
+            echo 1 wrr $((${2}*1000)) > /sys/kernel/debug/hnat/qdma_sch3 || exit 1
+        else
+            echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch3 || exit 1
+        fi
         ;;
 
     "add")

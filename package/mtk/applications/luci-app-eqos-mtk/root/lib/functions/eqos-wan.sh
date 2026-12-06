@@ -50,7 +50,7 @@ eqos_wan_rules() {
 			done < "$plan"
 		fi
 		echo 'COMMIT'
-	) | iptables-restore -w10 --noflush
+	) | iptables-restore --wait=10 --noflush
 }
 
 eqos_forget_wan() {
@@ -62,12 +62,13 @@ eqos_forget_wan() {
 }
 
 eqos_wan_rollback() {
-	local state="$1" index mark table dev gateway ctmark
-	eqos_wan_rules /dev/null /dev/null || return 1
+	local state="$1" index mark table dev gateway ctmark rc=0
+	eqos_wan_rules /dev/null /dev/null || rc=1
 	while read -r index mark table dev gateway ctmark; do
 		eqos_forget_wan "$mark" "$table"
 	done < "$state"
-	: > "$state"
+	[ "$rc" != 0 ] || : > "$state"
+	return "$rc"
 }
 
 loadbalance() {
@@ -115,6 +116,12 @@ loadbalance() {
 		changed=1
 	fi
 
+	if [ ! -s "$plan" ] && [ "$changed" = 0 ] &&
+	   ! iptables -t mangle -C PREROUTING -i br-lan -j eqos_wan 2>/dev/null; then
+		wan_policy_changed=0
+		return 0
+	fi
+
 	# Record ownership before writing routes so a failed apply can clean both.
 	cp "$plan" "$state" || return 1
 	while read -r index mark table dev gateway ctmark; do
@@ -124,7 +131,7 @@ loadbalance() {
 			set -- via "$gateway" dev "$dev"
 		fi
 		if ! ip -4 route replace default "$@" proto static table "$table" ||
-		   { ! ip -4 rule show pref "$((24000 + mark))" | grep -q "fwmark $(printf '0x%x' "$mark") lookup $table\( \|$\)" &&
+		   { ! ip -4 rule show pref "$((24000 + mark))" | grep -Eq "fwmark $(printf '0x%x' "$mark") lookup $table( |$)" &&
 		     ! ip -4 rule add pref "$((24000 + mark))" fwmark "$mark" table "$table"; }; then
 			log_debug "WAN apply failed for slot=$index, detaching EQOS routing"
 			eqos_wan_rollback "$state" || log_debug "WAN rollback needs retry"

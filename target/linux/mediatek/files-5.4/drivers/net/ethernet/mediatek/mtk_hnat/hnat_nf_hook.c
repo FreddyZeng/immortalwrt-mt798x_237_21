@@ -994,6 +994,35 @@ drop:
 
 }
 
+/* Stamp routed packets before mangle/FIB. The binding paths verify the
+ * stamp while holding entry_lock so queued packets cannot publish old policy.
+ */
+static void hnat_stamp_ipv4_policy(struct sk_buff *head_skb)
+{
+#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+	u32 gen = READ_ONCE(hnat_priv->ipv4_rule_gen);
+	struct sk_buff *segs = skb_shinfo(head_skb)->frag_list;
+
+	if (IS_SPACE_AVAILABLE_HEAD(head_skb))
+		skb_hnat_info(head_skb)->ipv4_rule_gen = gen;
+	while (segs) {
+		if (IS_SPACE_AVAILABLE_HEAD(segs))
+			skb_hnat_info(segs)->ipv4_rule_gen = gen;
+		segs = segs->next;
+	}
+#endif
+}
+
+static bool hnat_ipv4_policy_current(const struct sk_buff *skb,
+				     const struct foe_entry *entry)
+{
+#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
+	if (IS_IPV4_GRP(entry))
+		return skb_hnat_info(skb)->ipv4_rule_gen == hnat_priv->ipv4_rule_gen;
+#endif
+	return true;
+}
+
 static unsigned int
 mtk_hnat_ipv6_nf_pre_routing(void *priv, struct sk_buff *skb,
 			     const struct nf_hook_state *state)
@@ -1014,6 +1043,7 @@ mtk_hnat_ipv6_nf_pre_routing(void *priv, struct sk_buff *skb,
 		return NF_ACCEPT;
 	}
 
+	hnat_stamp_ipv4_policy(skb);
 	hnat_set_head_frags(state, skb, -1, hnat_set_iif);
 
 	pre_routing_print(skb, state->in, state->out, __func__);
@@ -1086,27 +1116,6 @@ drop:
  * without any functional regression.
  */
 
-
-/* Stamp routed packets before mangle/FIB. The binding paths verify the
- * stamp while holding entry_lock so queued packets cannot publish old policy.
- */
-static void hnat_stamp_ipv4_policy(struct sk_buff *skb)
-{
-#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
-	if (IS_SPACE_AVAILABLE_HEAD(skb))
-		skb_hnat_info(skb)->ipv4_rule_gen = READ_ONCE(hnat_priv->ipv4_rule_gen);
-#endif
-}
-
-static bool hnat_ipv4_policy_current(const struct sk_buff *skb,
-				    const struct foe_entry *entry)
-{
-#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
-	if (IS_IPV4_GRP(entry))
-		return skb_hnat_info(skb)->ipv4_rule_gen == hnat_priv->ipv4_rule_gen;
-#endif
-	return true;
-}
 
 static unsigned int
 mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
@@ -2160,27 +2169,27 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
 		return NF_ACCEPT;
 
 	entry = &hnat_priv->foe_table_cpu[skb_hnat_ppe(skb)][skb_hnat_entry(skb)];
-	spin_lock(&hnat_priv->entry_lock);
-	
+	spin_lock_bh(&hnat_priv->entry_lock);
+
 	if (entry_hnat_is_bound(entry) || !hnat_ipv4_policy_current(skb, entry)) {
-		spin_unlock(&hnat_priv->entry_lock);
+		spin_unlock_bh(&hnat_priv->entry_lock);
 		return NF_ACCEPT;
 	}
 
-	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH)
-		{spin_unlock(&hnat_priv->entry_lock);
+	if (skb_hnat_reason(skb) != HIT_UNBIND_RATE_REACH) {
+		spin_unlock_bh(&hnat_priv->entry_lock);
 		return NF_ACCEPT;
-		}
+	}
 
 	eth = eth_hdr(skb);
 	memcpy(&bfib1_tx, &entry->bfib1, sizeof(entry->bfib1));
 
 	/*not bind multicast if PPE mcast not enable*/
 	if (!hnat_priv->data->mcast) {
-		if (is_multicast_ether_addr(eth->h_dest))
-			{spin_unlock(&hnat_priv->entry_lock);
+		if (is_multicast_ether_addr(eth->h_dest)) {
+			spin_unlock_bh(&hnat_priv->entry_lock);
 			return NF_ACCEPT;
-			}	
+		}
 
 		if (IS_IPV4_GRP(entry))
 			entry->ipv4_hnapt.iblk2.mcast = 0;
@@ -2305,7 +2314,7 @@ int mtk_sw_nat_hook_tx(struct sk_buff *skb, int gmac_no)
 	bfib1_tx.state = BIND;
 	wmb();
 	memcpy(&entry->bfib1, &bfib1_tx, sizeof(bfib1_tx));
-	spin_unlock(&hnat_priv->entry_lock);
+	spin_unlock_bh(&hnat_priv->entry_lock);
 	return NF_ACCEPT;
 }
 
@@ -2425,15 +2434,19 @@ static unsigned int mtk_hnat_accel_type(struct sk_buff *skb)
 static bool hnat_ipv4_tuple_matches(const struct foe_entry *entry,
 				    const struct nf_conntrack_tuple *tuple)
 {
-	return IS_IPV4_HNAPT(entry) &&
-	       tuple->src.l3num == NFPROTO_IPV4 &&
-	       (tuple->dst.protonum == IPPROTO_UDP ||
-		tuple->dst.protonum == IPPROTO_TCP) &&
-	       entry->bfib1.udp == (tuple->dst.protonum == IPPROTO_UDP) &&
-	       entry->ipv4_hnapt.sip == ntohl(tuple->src.u3.ip) &&
-	       entry->ipv4_hnapt.dip == ntohl(tuple->dst.u3.ip) &&
-	       entry->ipv4_hnapt.sport == ntohs(tuple->src.u.all) &&
-	       entry->ipv4_hnapt.dport == ntohs(tuple->dst.u.all);
+	if (!IS_IPV4_GRP(entry) || tuple->src.l3num != NFPROTO_IPV4 ||
+	    (tuple->dst.protonum != IPPROTO_UDP &&
+	     tuple->dst.protonum != IPPROTO_TCP) ||
+	    entry->bfib1.udp != (tuple->dst.protonum == IPPROTO_UDP) ||
+	    entry->ipv4_hnapt.sip != ntohl(tuple->src.u3.ip) ||
+	    entry->ipv4_hnapt.dip != ntohl(tuple->dst.u3.ip))
+		return false;
+
+	if (IS_IPV4_HNAPT(entry))
+		return entry->ipv4_hnapt.sport == ntohs(tuple->src.u.all) &&
+		       entry->ipv4_hnapt.dport == ntohs(tuple->dst.u.all);
+
+	return true;
 }
 
 static bool hnat_keepalive_matches(const struct sk_buff *skb,
@@ -2449,10 +2462,13 @@ static bool hnat_keepalive_matches(const struct sk_buff *skb,
 	tuple = nf_ct_tuple(ct, CTINFO2DIR(ctinfo));
 	if (hnat_ipv4_tuple_matches(entry, tuple)) {
 		other = nf_ct_tuple(ct, !CTINFO2DIR(ctinfo));
-		return entry->ipv4_hnapt.new_sip == ntohl(other->dst.u3.ip) &&
-		       entry->ipv4_hnapt.new_dip == ntohl(other->src.u3.ip) &&
-		       entry->ipv4_hnapt.new_sport == ntohs(other->dst.u.all) &&
-		       entry->ipv4_hnapt.new_dport == ntohs(other->src.u.all);
+		if (entry->ipv4_hnapt.new_sip != ntohl(other->dst.u3.ip) ||
+		    entry->ipv4_hnapt.new_dip != ntohl(other->src.u3.ip))
+			return false;
+		if (IS_IPV4_HNAPT(entry))
+			return entry->ipv4_hnapt.new_sport == ntohs(other->dst.u.all) &&
+			       entry->ipv4_hnapt.new_dport == ntohs(other->src.u.all);
+		return true;
 	}
 
 	if (!IS_IPV6_5T_ROUTE(entry) || tuple->src.l3num != NFPROTO_IPV6 ||
@@ -2481,18 +2497,30 @@ static bool mtk_hnat_keepalive(struct sk_buff *skb, struct foe_entry *entry)
 	bool bound;
 	u8 dscp;
 
-	spin_lock(&hnat_priv->entry_lock);
+	spin_lock_bh(&hnat_priv->entry_lock);
 	bound = entry_hnat_is_bound(entry);
-	if (!bound || !hnat_keepalive_matches(skb, entry))
+	if (!bound)
+		goto unlock;
+
+	if (hnat_priv->data->version == MTK_HNAT_V3 &&
+	    hnat_priv->data->mcast && entry->bfib1.sta == 1)
+		entry->ipv4_hnapt.m_timestamp = foe_timestamp(hnat_priv);
+
+	if (!hnat_keepalive_matches(skb, entry))
 		goto unlock;
 
 	if (!IS_HQOS_MODE || !hnat_priv->dscp_en) {
-		if (IS_IPV4_HNAPT(entry))
+		if (IS_IPV4_GRP(entry)) {
+			if (skb->protocol != htons(ETH_P_IP))
+				goto unlock;
 			dscp = ipv4_get_dsfield(ip_hdr(skb));
-		else
+		} else {
+			if (skb->protocol != htons(ETH_P_IPV6))
+				goto unlock;
 			dscp = ipv6_get_dsfield(ipv6_hdr(skb));
+		}
 
-		if (dscp != (IS_IPV4_HNAPT(entry) ?
+		if (dscp != (IS_IPV4_GRP(entry) ?
 			     entry->ipv4_hnapt.iblk2.dscp :
 			     entry->ipv6_5t_route.iblk2.dscp)) {
 			hnat_invalidate_bound(entry);
@@ -2501,11 +2529,8 @@ static bool mtk_hnat_keepalive(struct sk_buff *skb, struct foe_entry *entry)
 			goto unlock;
 		}
 	}
-	if (hnat_priv->data->version == MTK_HNAT_V3 &&
-	    hnat_priv->data->mcast && entry->bfib1.sta == 1)
-		entry->ipv4_hnapt.m_timestamp = foe_timestamp(hnat_priv);
 unlock:
-	spin_unlock(&hnat_priv->entry_lock);
+	spin_unlock_bh(&hnat_priv->entry_lock);
 	return bound;
 }
 
@@ -2571,10 +2596,10 @@ static unsigned int mtk_hnat_nf_post_routing(
 
 		if (fn && fn(skb, arp_dev, &hw_path))
 			break;
-		spin_lock(&hnat_priv->entry_lock);
+		spin_lock_bh(&hnat_priv->entry_lock);
 		if (hnat_ipv4_policy_current(skb, entry))
 			skb_to_hnat_info(skb, out, entry, &hw_path);
-		spin_unlock(&hnat_priv->entry_lock);
+		spin_unlock_bh(&hnat_priv->entry_lock);
 		break;
 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
 		if (fn && !mtk_hnat_accel_type(skb))
@@ -2867,7 +2892,6 @@ static unsigned int mtk_hnat_tproxy_protection_v4(
 
 	spin_lock_bh(&hnat_priv->entry_lock);
 	if (entry_hnat_is_bound(entry) &&
-	    hnat_ipv4_policy_current(skb, entry) &&
 	    hnat_ipv4_tuple_matches(entry, &tuple)) {
 		hnat_invalidate_bound(entry);
 		hnat_cache_ebl(1);

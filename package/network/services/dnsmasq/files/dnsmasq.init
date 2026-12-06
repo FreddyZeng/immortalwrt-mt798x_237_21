@@ -1150,11 +1150,23 @@ dnsmasq_start()
 
 	procd_close_instance
 
+	local dns_redirect dns_port proto
 	config_get_bool dns_redirect "$cfg" dns_redirect 0
 	config_get dns_port "$cfg" port 53
 	if [ "$dns_redirect" = 1 ]; then
-		iptables -t nat -A PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port
-		[ -n "$(command -v ip6tables)" ] && ip6tables -t nat -A PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port
+		case "$dns_port" in
+			''|0|*[!0-9]*) ;;
+			*)
+				for proto in udp tcp; do
+					iptables -w 5 -t nat -C PREROUTING -m comment --comment "DNSMASQ" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
+						iptables -w 5 -t nat -A PREROUTING -m comment --comment "DNSMASQ" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port"
+					if [ -n "$(command -v ip6tables)" ]; then
+						ip6tables -w 5 -t nat -C PREROUTING -m comment --comment "DNSMASQ" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
+							ip6tables -w 5 -t nat -A PREROUTING -m comment --comment "DNSMASQ" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port"
+					fi
+				done
+				;;
+		esac
 	fi
 }
 
@@ -1173,12 +1185,36 @@ dnsmasq_stop()
 	rm -f ${BASEDHCPSTAMPFILE}.${cfg}.*.dhcp
 }
 
-iptables_clear()
+iptables_clear_port()
 {
-	config_get dns_port "$cfg" port 53
-	iptables -t nat -D PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port 2>"/dev/null"
-	[ -n "$(command -v ip6tables)" ] && ip6tables -t nat -D PREROUTING -m comment --comment "DNSMASQ" -p udp --dport 53 -j REDIRECT --to-ports $dns_port 2>"/dev/null"
+	local dns_port="$1" proto
+	case "$dns_port" in
+		''|0|*[!0-9]*) return 0 ;;
+	esac
+	for proto in udp tcp; do
+		while iptables -w 5 -t nat -D PREROUTING -m comment --comment "DNSMASQ" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null; do :; done
+		if [ -n "$(command -v ip6tables)" ]; then
+			while ip6tables -w 5 -t nat -D PREROUTING -m comment --comment "DNSMASQ" -p "$proto" --dport 53 -j REDIRECT --to-ports "$dns_port" 2>/dev/null; do :; done
+		fi
+	done
 }
+
+iptables_clear_section()
+{
+	local cfg="$1" dns_port
+	config_get dns_port "$cfg" port 53
+	[ "$dns_port" = "53" ] && cleared_53=1
+	iptables_clear_port "$dns_port"
+}
+
+iptables_clear()
+(
+	local cleared_53=0
+	config_cb() { :; }
+	config_load dhcp
+	config_foreach iptables_clear_section dnsmasq
+	[ "$cleared_53" = 1 ] || iptables_clear_port 53
+)
 
 add_interface_trigger()
 {
