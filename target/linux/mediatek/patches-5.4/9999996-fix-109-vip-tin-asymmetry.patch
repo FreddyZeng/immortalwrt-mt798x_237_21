@@ -1,6 +1,6 @@
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -1762,12 +1762,15 @@
+@@ -1765,13 +1765,16 @@
  		return &q->tins[highest_priority_tin];
  	}
  
@@ -18,3 +18,4 @@
 +				return &q->tins[highest_priority_tin];
  		}
  	}
+ 

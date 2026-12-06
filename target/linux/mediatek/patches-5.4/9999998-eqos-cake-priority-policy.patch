@@ -13,8 +13,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  obj-$(CONFIG_NET_SOCK_MSG) += skmsg.o
 --- a/net/sched/sch_cake.c
 +++ b/net/sched/sch_cake.c
-@@ -79,6 +79,11 @@
- #include <net/netfilter/nf_conntrack.h>
+@@ -80,6 +80,11 @@
  #include <net/netfilter/nf_conntrack_core.h>
  #include <net/netfilter/nf_conntrack_tuple.h>
  #endif
@@ -25,6 +24,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +#include <net/mtk_eqos.h>
  
  #define CAKE_SET_WAYS (8)
+ #define CAKE_MAX_TINS (8)
 @@ -1620,232 +1625,234 @@
  	}
  }
