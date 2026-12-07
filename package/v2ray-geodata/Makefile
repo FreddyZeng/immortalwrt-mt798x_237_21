@@ -44,13 +44,15 @@ define Build/Compile
 	( \
 		cd $(PKG_BUILD_DIR) && \
 		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOIP_URL) -o geoip.dat --progress-bar && \
+		curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOIP_URL).sha256sum -o geoip.dat.sha256sum && \
+		grep -qE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum && \
+		! grep -qE '^[0-9a-fA-F]{65}' geoip.dat.sha256sum && \
+		printf '%s  geoip.dat\n' "`grep -oE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum | head -n1`" | sha256sum -c - && \
 		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOSITE_URL) -o geosite.dat --progress-bar && \
-		exp="$$(curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOIP_URL).sha256sum | awk '{print $$1}')" && \
-		act="$$(sha256sum geoip.dat | awk '{print $$1}')" && \
-		[ -n "$$exp" ] && [ "$$exp" = "$$act" ] && \
-		exp="$$(curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOSITE_URL).sha256sum | awk '{print $$1}')" && \
-		act="$$(sha256sum geosite.dat | awk '{print $$1}')" && \
-		[ -n "$$exp" ] && [ "$$exp" = "$$act" ] || exit 1 ; \
+		curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOSITE_URL).sha256sum -o geosite.dat.sha256sum && \
+		grep -qE '^[0-9a-fA-F]{64}' geosite.dat.sha256sum && \
+		! grep -qE '^[0-9a-fA-F]{65}' geosite.dat.sha256sum && \
+		printf '%s  geosite.dat\n' "`grep -oE '^[0-9a-fA-F]{64}' geosite.dat.sha256sum | head -n1`" | sha256sum -c - ; \
 	)
 endef
 
