@@ -25,7 +25,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  
  #define CAKE_SET_WAYS (8)
  #define CAKE_MAX_TINS (8)
-@@ -1620,232 +1625,234 @@
+@@ -1620,232 +1625,286 @@
  	}
  }
  
@@ -218,6 +218,48 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +				return MTK_EQOS_VIP;
 +			}
 +		}
++#if IS_REACHABLE(CONFIG_NF_CONNTRACK) && defined(CONFIG_NF_CONNTRACK_MARK)
++		if (mtk_eqos_proxy_vip_enabled()) {
++			enum ip_conntrack_info ctinfo;
++			struct nf_conn *ct;
++			const struct nf_conntrack_tuple_hash *hash = NULL;
++			bool proxy_vip = false;
++
++			rcu_read_lock();
++			ct = nf_ct_get(skb, &ctinfo);
++			if (!ct && nhoff >= 0 &&
++			    skb->len >= sizeof(struct ipv6hdr) &&
++			    (unsigned int)nhoff <= skb->len - sizeof(struct ipv6hdr)) {
++				struct nf_conntrack_tuple tuple;
++				struct net *net = dev_net(qdisc_dev(sch));
++
++				if (nf_ct_get_tuplepr(skb, nhoff,
++						      NFPROTO_IPV6, net,
++						      &tuple)) {
++					hash = nf_conntrack_find_get(net,
++								     &nf_ct_zone_dflt,
++								     &tuple);
++					if (hash)
++						ct = nf_ct_tuplehash_to_ctrack(hash);
++				}
++			}
++			if (ct && nf_ct_l3num(ct) == NFPROTO_IPV6) {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_HIT);
++				if (ct->mark & 0x4000)
++					proxy_vip = true;
++			} else {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_MISS);
++			}
++			if (hash)
++				nf_ct_put(ct);
++			rcu_read_unlock();
++
++			if (proxy_vip) {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_PROXY);
++				return MTK_EQOS_VIP;
++			}
++		}
++#endif
 +		mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NORMAL);
 +		return MTK_EQOS_NORMAL;
 +	}
@@ -282,6 +324,16 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +
 +		if (ct && nf_ct_l3num(ct) == NFPROTO_IPV4) {
 +			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_HIT);
++#ifdef CONFIG_NF_CONNTRACK_MARK
++			if (mtk_eqos_proxy_vip_enabled() &&
++			    (ct->mark & 0x4000)) {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_PROXY);
++				if (hash)
++					nf_ct_put(ct);
++				rcu_read_unlock();
++				return MTK_EQOS_VIP;
++			}
++#endif
 +			orig = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
 +			reply = nf_ct_tuple(ct, IP_CT_DIR_REPLY);
 +			header.saddr = orig->src.u3.ip;
@@ -475,7 +527,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  
  	return &q->tins[tin];
  }
-@@ -2532,18 +2539,18 @@
+@@ -2532,18 +2591,18 @@
  		if (i > 5) {
  			if (i == 7) {
  				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
@@ -498,7 +550,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  			}
  		}
  
-@@ -2649,18 +2656,18 @@
+@@ -2647,18 +2706,18 @@
  		if (i > 5) {
  			if (i == 7) {
  				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),

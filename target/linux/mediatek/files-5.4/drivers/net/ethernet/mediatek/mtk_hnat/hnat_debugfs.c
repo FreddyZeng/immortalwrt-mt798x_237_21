@@ -2428,18 +2428,28 @@ static ssize_t hnat_invalidate_ipv4_write(struct file *file,
 	int udp;
 	ssize_t ret = -EINVAL;
 
-	if (!count || count >= PAGE_SIZE || *ppos)
+	if (!count || count >= PAGE_SIZE || *ppos < 0)
 		return -EINVAL;
 	input = memdup_user_nul(buf, count);
 	if (IS_ERR(input))
 		return PTR_ERR(input);
+
+	cursor = strim(input);
+	if (*ppos > 0) {
+		if (cursor[0] == '\0') {
+			*ppos += count;
+			ret = count;
+		}
+		kfree(input);
+		return ret;
+	}
+
 	prefixes = kcalloc(256, sizeof(*prefixes), GFP_KERNEL);
 	if (!prefixes) {
 		kfree(input);
 		return -ENOMEM;
 	}
 
-	cursor = strim(input);
 	token = strsep(&cursor, " \t\n");
 	if (!strcmp(token, "udp"))
 		udp = 1;
@@ -2563,18 +2573,31 @@ static ssize_t hnat_eqos_stats_write(struct file *file, const char __user *buf,
 {
 	struct seq_file *m = file->private_data;
 	struct mtk_hnat *h = m->private;
-	char cmd[16];
-	size_t len;
+	char *input, *cmd;
 
-	if (!count || count >= sizeof(cmd))
+	if (!count || count >= PAGE_SIZE || *ppos < 0)
 		return -EINVAL;
-	if (copy_from_user(cmd, buf, count))
-		return -EFAULT;
-	cmd[count] = '\0';
-	len = strcspn(cmd, " \t\r\n");
-	cmd[len] = '\0';
-	if (strcmp(cmd, "0") && strcmp(cmd, "reset"))
+	input = memdup_user_nul(buf, count);
+	if (IS_ERR(input))
+		return PTR_ERR(input);
+
+	cmd = strim(input);
+	if (*ppos > 0) {
+		ssize_t ret = -EINVAL;
+
+		if (cmd[0] == '\0') {
+			*ppos += count;
+			ret = count;
+		}
+		kfree(input);
+		return ret;
+	}
+
+	if (strcmp(cmd, "0") && strcmp(cmd, "reset")) {
+		kfree(input);
 		return -EINVAL;
+	}
+	kfree(input);
 
 	atomic64_set(&h->eqos_stats.bind_vip_up_q0, 0);
 	atomic64_set(&h->eqos_stats.bind_vip_dn_q32, 0);
