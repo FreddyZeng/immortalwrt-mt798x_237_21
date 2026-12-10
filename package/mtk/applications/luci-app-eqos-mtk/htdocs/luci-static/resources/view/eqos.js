@@ -16,59 +16,93 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map('eqos', _('EQoS'),
- 			_('Network speed control service.(Compatiable with Mediatek HNAT)'));
- 			
+			_('Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited BE).'));
+
 		s = m.section(form.NamedSection, 'config', 'eqos');
 
 		o = s.option(form.Flag, 'enabled', _('Enable'));
 		o.default = o.disabled;
 		o.rmempty = false;
-		
-		o = s.option(form.Value, 'interface', _('Load balance'),
-			_('Please set a different gateway hop for each network interface before filling in the network interface name. Fill in PPPOE-WAN for dialing and eth1 for DHCP. Leaving it blank to disable it.Please use commas as interface name separators. Example: pppoe-wan,eth1'));
+
+		o = s.option(form.Value, 'interface', _('Multi-WAN load balance (IPv4)'),
+			_('Comma-separated WAN interface names (up to 15, indexed 0-14; e.g. pppoe-wan,eth1). Set distinct gateway metrics first. Leave blank to disable and follow system routing / mwan3.'));
+		o.placeholder = 'pppoe-wan,eth1';
 		o.rmempty = true;
-		
-		o = s.option(form.Flag, 'ipv6enabled', _('IPV6Enable'));
+
+		o = s.option(form.Flag, 'ipv6enabled', _('IPv6 hardware QoS'),
+			_('Apply MAC-based IPv6 HNAT QoS (VIP MAC / WRR / rate-limit). Multi-WAN load balance above applies to IPv4 only.'));
 		o.default = o.disabled;
 		o.rmempty = false;
-		
-		o = s.option(form.Flag, 'smarthqos', _('SMART_HWQOS'),
-		_('Enabling fair queue will automatically perform hardware offloading for every local host'));
+
+		o = s.option(form.Flag, 'smarthqos', _('Smart hardware fair queue (WRR)'),
+			_('Automatically hash DHCP hosts into 29 hardware WRR slots (Q2-Q30 / Q34-Q62) for per-device fairness. Fully compatible with VIP, 109 Game UDP, and fixed rate limits.'));
 		o.default = o.disabled;
 		o.rmempty = false;
-		
+
 		o = s.option(form.Value, 'download', _('Download speed (Mbit/s)'),
-			_('Total download bandwidth.'));
+			_('Total WRR download bandwidth cap (sch3) for regular and rate-limited queues. Does not cap VIP (Q32) or 109 Game UDP (Q33).'));
 		o.datatype = 'and(uinteger,min(1))';
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'upload', _('Upload speed (Mbit/s)'),
-			_('Total upload bandwidth.'));
+			_('Total WRR upload bandwidth cap (sch2) for regular and rate-limited queues. Does not cap VIP (Q0) or 109 Game UDP (Q1).'));
 		o.datatype = 'and(uinteger,min(1))';
 		o.rmempty = false;
-		
 
+		o = s.option(form.Value, 'game_udp_exclude_ports', _('109 Game UDP excluded ports'),
+			_('UDP ports excluded from 192.168.109.0/24 Game SP queue (Q1/Q33) and demoted to WRR (e.g. QUIC/HTTP3). Space- or comma-separated; leave blank to exclude none.'));
+		o.placeholder = '443 80';
+		o.rmempty = true;
+		o.cfgvalue = function(section_id) {
+			var val = uci.get('eqos', section_id, 'game_udp_exclude_ports');
+			if (val == null)
+				return '443 80';
+			return (String(val).trim().toLowerCase() === 'none') ? '' : val;
+		};
+		o.validate = function(section_id, value) {
+			var v = (value || '').trim();
+			if (!v)
+				return true;
+			var parts = v.split(/[\s,]+/);
+			for (var i = 0; i < parts.length; i++) {
+				if (!/^\d+$/.test(parts[i]))
+					return _('Expecting space- or comma-separated port numbers (1-65535)');
+				var port = parseInt(parts[i], 10);
+				if (port < 1 || port > 65535)
+					return _('Expecting space- or comma-separated port numbers (1-65535)');
+			}
+			return true;
+		};
+		o.write = function(section_id, formvalue) {
+			var v = (formvalue || '').trim();
+			uci.set('eqos', section_id, 'game_udp_exclude_ports', v || 'none');
+		};
+		o.remove = function(section_id) {
+			uci.set('eqos', section_id, 'game_udp_exclude_ports', 'none');
+		};
 
-		s = m.section(form.TableSection, 'device', _('Speed limit and route choose based on IP address(Auto use hardware QOS)'));
+		s = m.section(form.TableSection, 'device',
+			_('Per-device VIP, rate limit and WAN binding (HNAT QoS)'),
+			_('Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 & CAKE Tin 7; (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared Q31/Q63 using max rate per direction (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33. Unit for per-device limits is kbit/s (0 = unlimited).'));
 		s.addremove = true;
 		s.anonymous = true;
 		s.sortable = true;
 
 		o = s.option(form.Flag, 'enabled', _('Enable'));
 		o.default = o.enabled;
-		
+
 		var hosts = data[1]?.hosts || {};
-		o = s.option(form.Value, 'ip', _('IPV4 address'));
+		o = s.option(form.Value, 'ip', _('IPv4 address'));
 		o.datatype = 'ip4addr';
 		for (var i of Object.entries(hosts))
 			for (var v in (i[1]?.ipaddrs || {}))
 				if (i[1].ipaddrs[v]) {
 					var ip_addr = i[1].ipaddrs[v], ip_host = i[1].name;
-					o.value(ip_addr, ip_host ? String.format('%s (%s)', ip_host, ip_addr) : ip_addr)
+					o.value(ip_addr, ip_host ? String.format('%s (%s)', ip_host, ip_addr) : ip_addr);
 				}
 		o.rmempty = true;
-		
-		o = s.option(form.Value, 'mac', _('IPV6 host'));
+
+		o = s.option(form.Value, 'mac', _('MAC address (IPv6 / VIP MAC)'));
 		o.datatype = 'macaddr';
 		Object.keys(hosts).forEach(function(mac) {
 			var hint = hosts[mac].name || L.toArray(hosts[mac].ipaddrs || hosts[mac].ipv4)[0];
@@ -78,17 +112,23 @@ return view.extend({
 
 		o = s.option(form.Value, 'download', _('Download speed (kbit/s)'));
 		o.datatype = 'and(uinteger,min(0))';
-		o.rmempty = false;
+		o.default = '0';
+		o.placeholder = '0';
+		o.rmempty = true;
 
 		o = s.option(form.Value, 'upload', _('Upload speed (kbit/s)'));
 		o.datatype = 'and(uinteger,min(0))';
-		o.rmempty = false;
-
-		o = s.option(form.Value, 'comment', _('Comment'));
+		o.default = '0';
+		o.placeholder = '0';
 		o.rmempty = true;
-		
-		o = s.option(form.Value, 'interfacename', _('InterfaceName(start from 0)'));
-		o.datatype = 'and(uinteger,min(0))';
+
+		o = s.option(form.Value, 'comment', _('Comment / VIP (vip or 64)'));
+		o.placeholder = 'vip / 64 / ...';
+		o.rmempty = true;
+
+		o = s.option(form.Value, 'interfacename', _('WAN index (0-14, optional)'));
+		o.datatype = 'and(uinteger,range(0,14))';
+		o.placeholder = '0-14';
 		o.rmempty = true;
 
 		return m.render();

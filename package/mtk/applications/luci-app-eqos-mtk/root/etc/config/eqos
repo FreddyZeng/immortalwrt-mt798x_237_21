@@ -1,13 +1,26 @@
-# The bandwidth unit is Mbit/s
+# Global WRR bandwidth unit is Mbit/s (caps regular + rate-limited sch2/sch3 only;
+# does not cap VIP Q0/Q32 or 109 Game UDP Q1/Q33).
+# game_udp_exclude_ports: space- or comma-separated UDP ports excluded from
+# 192.168.109.0/24 Game SP queue; set to 'none' or '' to exclude no ports.
 config eqos 'config'
 	option enabled      0
 	option download     100
 	option upload       20
 	option game_udp_exclude_ports '443 80'
 
-# Limiting the bandwidth of a single Device
+# Per-device rate limit example (unit is kbit/s; 0 = unlimited on that direction).
+# All rate-limited devices share Q31 (upload) / Q63 (download) using the max rate
+# per direction, and override built-in static VIP (192.168.110-119.10-39) and 109.
 #config device
-#	option ip       "192.168.1.100"
-#	option download 10
-#	option upload   5
-#	option comment  1
+#	option enabled  1
+#	option ip       '192.168.1.100'
+#	option download 10000
+#	option upload   5000
+#	option comment  'NAS'
+
+# Explicit VIP device example (comment 'vip' or '64', case-insensitive; SP Q0/Q32 & CAKE Tin 7).
+#config device
+#	option enabled  1
+#	option ip       '192.168.1.200'
+#	option mac      'aa:bb:cc:dd:ee:ff'
+#	option comment  'vip'

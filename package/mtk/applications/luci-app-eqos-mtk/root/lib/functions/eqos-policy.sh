@@ -72,7 +72,11 @@ eqos_sync_vip_macs() {
 		function consider_ip_mac(ip, mac) {
 			mac = tolower(mac)
 			if (!valid_unicast_mac(mac)) return
-			if (limited_ip[ip] || limited_mac[mac]) return
+			if (limited_ip[ip]) {
+				limited_mac[mac] = 1
+				return
+			}
+			if (limited_mac[mac]) return
 			if (vip_ip[ip] || is_static_vip_ip(ip)) {
 				vip_mac[mac] = 1
 			}
@@ -252,11 +256,20 @@ eqos_ipv4_rules() {
 			# 5th-packet length trap; bulk QUIC/HTTP3 ports restored to WRR).
 			echo '-A eqos -s 192.168.109.0/24 -p udp -j DSCP --set-dscp 1'
 			echo '-A eqos -d 192.168.109.0/24 -p udp -j DSCP --set-dscp 33'
-			for port in $(printf '%s' "$exclude_ports" | tr ',' ' '); do
-				case "$port" in
-					""|*[!0-9]*) continue ;;
-				esac
-				[ "$port" -ge 1 ] && [ "$port" -le 65535 ] || continue
+			printf '%s\n' "$exclude_ports" | awk '
+				{
+					n = split($0, parts, /[, \t\r]+/)
+					for (i = 1; i <= n; i++) {
+						tok = parts[i]
+						if (tok !~ /^[0-9]+$/) continue
+						sub(/^0+/, "", tok)
+						if (length(tok) >= 1 && length(tok) <= 5) {
+							p = tok + 0
+							if (p >= 1 && p <= 65535 && !seen[p]++) print p
+						}
+					}
+				}
+			' | while read -r port; do
 				echo "-A eqos -s 192.168.109.0/24 -p udp --dport $port -j DSCP --set-dscp 2"
 				echo "-A eqos -d 192.168.109.0/24 -p udp --sport $port -j DSCP --set-dscp 34"
 			done
@@ -273,10 +286,24 @@ eqos_ipv4_rules() {
 			done < "$effective"
 
 			# 6. Explicit rate-limited devices (overrides static VIP and 109).
+			# Only place direction(s) with rate > 0 into shared Q31/Q63;
+			# a 0-rate direction uses the device's per-user WRR slot so it
+			# still overrides static VIP/109 without inheriting another
+			# device's Q31/Q63 cap on the unlimited direction.
 			while read -r ip dl up kind mac binding; do
 				[ "$ip" != "-" ] && [ "$kind" = limited ] || continue
-				echo "-A eqos -s $ip/32 -j DSCP --set-dscp 31"
-				echo "-A eqos -d $ip/32 -j DSCP --set-dscp 63"
+				hash="$(printf '%s' "$ip" | md5sum | cut -c1-8)"
+				mark=$((0x$hash % 29 + 2))
+				if [ "${up:-0}" -gt 0 ]; then
+					echo "-A eqos -s $ip/32 -j DSCP --set-dscp 31"
+				else
+					echo "-A eqos -s $ip/32 -j DSCP --set-dscp $mark"
+				fi
+				if [ "${dl:-0}" -gt 0 ]; then
+					echo "-A eqos -d $ip/32 -j DSCP --set-dscp 63"
+				else
+					echo "-A eqos -d $ip/32 -j DSCP --set-dscp $((mark + 32))"
+				fi
 			done < "$effective"
 		fi
 		echo 'COMMIT'

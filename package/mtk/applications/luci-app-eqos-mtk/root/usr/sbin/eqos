@@ -51,24 +51,31 @@ update_rl_hw_rate() {
     local cur_dl=${1:-0}
     local cur_up=${2:-0}
     local max_dl max_up
-    read max_dl max_up < "$rl_max_file" 2>/dev/null || { max_dl=0; max_up=0; }
+    if [ -r "$rl_max_file" ]; then
+        read max_dl max_up < "$rl_max_file" || { max_dl=0; max_up=0; }
+    else
+        max_dl=0
+        max_up=0
+    fi
 
     [ "$cur_dl" -gt "$max_dl" ] && max_dl=$cur_dl
     [ "$cur_up" -gt "$max_up" ] && max_up=$cur_up
     echo "$max_dl $max_up" > "$rl_max_file" || return 1
 
     # Q31: 上传限速队列（sch2），配置硬件 max_rate shaper
+    # 若所有限速设备上传均为 0（不限上传），保持 max_en=0（不设队列上限，沿用 sch2 总带宽）
     if [ "$max_up" -gt 0 ]; then
-        echo 2 0 0 1 $max_up 4 4 > /sys/kernel/debug/hnat/qdma_txq31 || return 1
+        echo 2 0 0 1 "$max_up" 4 4 > /sys/kernel/debug/hnat/qdma_txq31 || return 1
     else
         echo 2 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq31 || return 1
     fi
 
     # Q63: 下载限速队列（sch3），配置硬件 max_rate shaper
+    # 若所有限速设备下载均为 0（不限下载），保持 max_en=0（不设队列上限，沿用 sch3 总带宽）
     if [ "$max_dl" -gt 0 ]; then
-        echo 3 0 0 1 $max_dl 4 4 > /sys/kernel/debug/hnat/qdma_txq63
+        echo 3 0 0 1 "$max_dl" 4 4 > /sys/kernel/debug/hnat/qdma_txq63 || return 1
     else
-        echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq63
+        echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq63 || return 1
     fi
 }
 
@@ -183,13 +190,14 @@ case "$1" in
 
     "add")
         ip="$2"
-        dl="$3"
-        up="$4"
-        comment="$5"   # "64" or "vip" = VIP device
+        dl="${3:-0}"
+        up="${4:-0}"
+        comment="$5"   # "64" or "vip" = VIP device (case-insensitive)
         macaddr="$6"
         ipv6="$7"
 
-        case "$comment" in
+        comment_norm="$(printf '%s' "$comment" | sed 's/^[ 	]*//; s/[ 	]*$//' | tr 'A-Z' 'a-z')"
+        case "$comment_norm" in
             64|vip) exit 0 ;;
         esac
 
@@ -197,20 +205,22 @@ case "$1" in
             echo "eqos add: skip device without ip/mac" >&2
             exit 1
         fi
-        if [ "${up:-0}" -ne 0 ] || [ "${dl:-0}" -ne 0 ]; then
-            update_rl_hw_rate "${dl:-0}" "${up:-0}" || exit 1
-            wrr_id=31
-        else
-            wrr_id=$(generate_index "${ip:-$macaddr}")
+        wrr_slot=$(generate_index "${ip:-$macaddr}")
+        up_qid="$wrr_slot"
+        dl_qid=$((wrr_slot + 32))
+        if [ "$up" -ne 0 ] || [ "$dl" -ne 0 ]; then
+            update_rl_hw_rate "$dl" "$up" || exit 1
+            [ "$up" -ne 0 ] && up_qid=31
+            [ "$dl" -ne 0 ] && dl_qid=63
         fi
         if [ "$ipv6" = 1 ] && [ -n "$macaddr" ]; then
             cleanup_ipv6_mac_rules "$macaddr"
             ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
-                -j MARK --set-xmark "$wrr_id/0x3f" || exit 1
+                -j MARK --set-xmark "$up_qid/0x3f" || exit 1
             ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
                 -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || exit 1
             ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
-                -j mark --mark-or "$((wrr_id + 32))" --mark-target CONTINUE || exit 1
+                -j mark --mark-or "$dl_qid" --mark-target CONTINUE || exit 1
         fi
         ;;
 

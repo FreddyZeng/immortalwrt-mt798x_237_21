@@ -53,7 +53,7 @@ log_boot_diag() {
 }
 
 parse_device() {
-	local cfg="$1" enabled ip download upload comment mac binding kind=regular
+	local cfg="$1" enabled ip download upload comment comment_norm mac binding kind=regular
 
 	config_get_bool enabled "$cfg" enabled 1
 	[ "$enabled" = 1 ] || return 0
@@ -63,6 +63,14 @@ parse_device() {
 	config_get upload "$cfg" upload 0
 	config_get comment "$cfg" comment
 	config_get binding "$cfg" interfacename
+
+	ip="$(printf '%s' "$ip" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	mac="$(printf '%s' "$mac" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	download="$(printf '%s' "$download" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	upload="$(printf '%s' "$upload" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	binding="$(printf '%s' "$binding" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	[ -n "$download" ] || download=0
+	[ -n "$upload" ] || upload=0
 	[ -n "$ip$mac" ] || return 0
 
 	if [ -n "$ip" ] && ! echo "$ip" | awk -F. '
@@ -83,10 +91,13 @@ parse_device() {
 	case "$download:$upload" in
 		*[!0-9:]*|:*|*:) device_error=1; return 0 ;;
 	esac
+	download="$(printf '%s' "$download" | sed 's/^0*\([0-9]\)/\1/')"
+	upload="$(printf '%s' "$upload" | sed 's/^0*\([0-9]\)/\1/')"
 	case "$binding" in
 		*[!0-9]*) device_error=1; return 0 ;;
 	esac
-	if [ "$comment" = vip ] || [ "$comment" = 64 ]; then
+	comment_norm="$(printf '%s' "$comment" | sed 's/^[ 	]*//; s/[ 	]*$//' | tr 'A-Z' 'a-z')"
+	if [ "$comment_norm" = "vip" ] || [ "$comment_norm" = "64" ]; then
 		kind=vip
 	elif [ "$download" -ne 0 ] || [ "$upload" -ne 0 ]; then
 		kind=limited
@@ -147,7 +158,14 @@ apply_locked() {
 	config_get interfaces config interface
 	config_get_bool ipv6 config ipv6enabled 0
 	config_get_bool smarthqos config smarthqos 0
-	config_get game_udp_exclude_ports config game_udp_exclude_ports "443 80"
+	if [ "${CONFIG_config_game_udp_exclude_ports+set}" = set ]; then
+		game_udp_exclude_ports="$CONFIG_config_game_udp_exclude_ports"
+	else
+		config_get game_udp_exclude_ports config game_udp_exclude_ports "443 80"
+	fi
+	case "$(printf '%s' "$game_udp_exclude_ports" | sed 's/^[ 	]*//; s/[ 	]*$//' | tr 'A-Z' 'a-z')" in
+		none) game_udp_exclude_ports="" ;;
+	esac
 
 	case "$download:$upload" in
 		*[!0-9:]*|:*|*:)
