@@ -1,7 +1,7 @@
 msgid ""
 msgstr "Content-Type: text/plain; charset=UTF-8"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:52
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:57
 msgid "109 Game UDP excluded ports"
 msgstr ""
 
@@ -17,15 +17,15 @@ msgstr ""
 msgid "Comma-separated WAN interface names (up to 15, indexed 0-14; e.g. pppoe-wan,eth1). Set distinct gateway metrics first. Leave blank to disable and follow system routing / mwan3."
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:125
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:130
 msgid "Comment / VIP (vip or 64)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:42
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:47
 msgid "Download speed (Mbit/s)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:113
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:118
 msgid "Download speed (kbit/s)"
 msgstr ""
 
@@ -35,12 +35,16 @@ msgid "EQoS"
 msgstr ""
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:23
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:91
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:96
 msgid "Enable"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:69
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:72
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:43
+msgid "Enable independent TC soft rate limiting on br-lan for rate-limited devices, covering SSR+ proxy and non-HNAT software paths (Mode A: direct traffic stays on hardware Q31/Q63 while proxy traffic is shaped independently on br-lan; skipped when no devices are rate-limited, and automatically bypasses LAN-to-LAN and VIP/regular devices)."
+msgstr ""
+
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:74
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:77
 msgid "Expecting space- or comma-separated port numbers (1-65535)"
 msgstr ""
 
@@ -52,7 +56,7 @@ msgstr ""
 msgid "Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited BE)."
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:95
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:100
 msgid "IPv4 address"
 msgstr ""
 
@@ -60,7 +64,7 @@ msgstr ""
 msgid "IPv6 hardware QoS"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:105
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:110
 msgid "MAC address (IPv6 / VIP MAC)"
 msgstr ""
 
@@ -68,38 +72,42 @@ msgstr ""
 msgid "Multi-WAN load balance (IPv4)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:85
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:90
 msgid "Per-device VIP, rate limit and WAN binding (HNAT QoS)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:86
-msgid "Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 & CAKE Tin 7; (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared Q31/Q63 using max rate per direction (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33. Unit for per-device limits is kbit/s (0 = unlimited)."
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:91
+msgid "Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 (80% cap) & CAKE Tin 7 (80% elastic threshold); (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared hardware Q31/Q63 for direct traffic (max rate per direction) plus independent per-IP br-lan TC shaping for proxy/soft-path traffic when enabled (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33 (10% cap, min 5 Mbit/s). Unit for per-device limits is kbit/s (0 = unlimited)."
+msgstr ""
+
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:42
+msgid "Proxy / soft-path rate limit (br-lan TC)"
 msgstr ""
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:37
 msgid "Smart hardware fair queue (WRR)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:43
-msgid "Total WRR download bandwidth cap (sch3) for regular and rate-limited queues. Does not cap VIP (Q32) or 109 Game UDP (Q33)."
-msgstr ""
-
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:48
-msgid "Total WRR upload bandwidth cap (sch2) for regular and rate-limited queues. Does not cap VIP (Q0) or 109 Game UDP (Q1)."
+msgid "Total download bandwidth cap (100% for WRR sch3 regular/rate-limited queues; VIP SP Q32 capped at 80%, 109 Game UDP SP Q33 capped at 10% with a 5 Mbit/s floor to prevent starving normal devices; CAKE Tin 7 elastic priority threshold 80%)."
 msgstr ""
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:53
+msgid "Total upload bandwidth cap (100% for WRR sch2 regular/rate-limited queues; VIP SP Q0 capped at 80%, 109 Game UDP SP Q1 capped at 10% with a 5 Mbit/s floor to prevent starving normal devices; CAKE Tin 7 elastic priority threshold 80%)."
+msgstr ""
+
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:58
 msgid "UDP ports excluded from 192.168.109.0/24 Game SP queue (Q1/Q33) and demoted to WRR (e.g. QUIC/HTTP3). Space- or comma-separated; leave blank to exclude none."
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:47
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:52
 msgid "Upload speed (Mbit/s)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:119
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:124
 msgid "Upload speed (kbit/s)"
 msgstr ""
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:129
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:134
 msgid "WAN index (0-14, optional)"
 msgstr ""

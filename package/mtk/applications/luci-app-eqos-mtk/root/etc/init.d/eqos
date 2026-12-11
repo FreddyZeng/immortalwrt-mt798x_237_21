@@ -13,6 +13,7 @@ BOOT_DIAG_LOG="/var/log/boot_net_diag.log"
 . /lib/functions/eqos-wan.sh
 . /lib/functions/eqos-dhcp.sh
 . /lib/functions/eqos-policy.sh
+. /lib/functions/eqos-tc.sh
 
 iptables() {
 	command iptables -w 10 "$@"
@@ -109,6 +110,7 @@ parse_device() {
 
 stop_locked() {
 	local wan_policy_changed=0 affected rc=0
+	eqos_tc_stop || rc=1
 	loadbalance "" /dev/null || rc=1
 	eqos_ipv4_rules /dev/null 0 0 || rc=1
 	if which ip6tables >/dev/null 2>&1; then
@@ -140,14 +142,14 @@ stop_locked() {
 }
 
 apply_locked() {
-	local enabled download upload interfaces ipv6 smarthqos game_udp_exclude_ports i
+	local enabled download upload interfaces ipv6 smarthqos lan_tc_enabled game_udp_exclude_ports i
 	local clients="$EQOS_STATE/clients-next" device_error=0
 	local ip dl up kind mac binding previous="$EQOS_STATE/clients"
 	local affected wan_policy_changed=0
 	config_load eqos
 	config_get_bool enabled config enabled 0
 	if [ "$enabled" != 1 ]; then
-		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ]; then
+		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ] || [ -f "$EQOS_TC_STATE" ] || ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1; then
 			stop_locked
 		fi
 		return $?
@@ -158,6 +160,7 @@ apply_locked() {
 	config_get interfaces config interface
 	config_get_bool ipv6 config ipv6enabled 0
 	config_get_bool smarthqos config smarthqos 0
+	config_get_bool lan_tc_enabled config lan_tc_enabled 1
 	if [ "${CONFIG_config_game_udp_exclude_ports+set}" = set ]; then
 		game_udp_exclude_ports="$CONFIG_config_game_udp_exclude_ports"
 	else
@@ -173,6 +176,8 @@ apply_locked() {
 			return 1
 			;;
 	esac
+	download="$(printf '%s' "$download" | sed 's/^0*\([0-9]\)/\1/')"
+	upload="$(printf '%s' "$upload" | sed 's/^0*\([0-9]\)/\1/')"
 
 	: > "$clients" || return 1
 	config_foreach parse_device device
@@ -287,6 +292,7 @@ apply_locked() {
 	eqos_ipv4_rules "$clients" "$smarthqos" 1 "$game_udp_exclude_ports" || return 1
 	eqos_publish_ipv4_policy || return 1
 	eqos_sync_vip_macs "$clients" "$ipv6" || return 1
+	eqos_tc_apply "$clients" "$lan_tc_enabled" || return 1
 	echo 1 > /sys/kernel/debug/hnat/qos_toggle || return 1
 	if [ "$smarthqos" = 1 ]; then
 		eqos_dhcp_rules "$clients" "$ipv6" || return 1
@@ -305,7 +311,7 @@ apply_locked() {
 	mv -f "$clients" "$EQOS_STATE/clients" || return 1
 	echo "$smarthqos $ipv6" > "$EQOS_STATE/active" || return 1
 	rm -f "$EQOS_STATE/installing"
-	log_boot_diag "policy applied (smarthqos=$smarthqos ipv6=$ipv6)"
+	log_boot_diag "policy applied (smarthqos=$smarthqos ipv6=$ipv6 lan_tc=$lan_tc_enabled)"
 }
 
 start_service() {

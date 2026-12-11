@@ -527,11 +527,13 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  
  	return &q->tins[tin];
  }
-@@ -2532,18 +2591,18 @@
+@@ -2531,19 +2590,19 @@
+ 
  		if (i > 5) {
  			if (i == 7) {
- 				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
+-				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
 -					      us_to_ns(10000));
++				cake_set_rate(b, q->rate_bps * 4 / 5, mtu, us_to_ns(q->target),
 +					      us_to_ns(q->interval));
  			} else {
  				cake_set_rate(b, rate, mtu, us_to_ns(q->target),
@@ -550,11 +552,13 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  			}
  		}
  
-@@ -2647,18 +2706,18 @@
+@@ -2646,19 +2705,19 @@
+ 
  		if (i > 5) {
  			if (i == 7) {
- 				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
+-				cake_set_rate(b, q->rate_bps, mtu, us_to_ns(q->target),
 -					      us_to_ns(10000));
++				cake_set_rate(b, q->rate_bps * 4 / 5, mtu, us_to_ns(q->target),
 +					      us_to_ns(q->interval));
  			} else {
  				cake_set_rate(b, rate, mtu, us_to_ns(q->target),

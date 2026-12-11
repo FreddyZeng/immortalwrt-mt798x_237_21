@@ -2,7 +2,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: LuCI Chinese Translation\n"
 "Report-Msgid-Bugs-To: \n"
-"PO-Revision-Date: 2026-12-10 00:00+0800\n"
+"PO-Revision-Date: 2026-12-11 00:00+0800\n"
 "Last-Translator: LuCI Maintainers\n"
 "Language-Team: Chinese (Simplified)\n"
 "Language: zh_Hans\n"
@@ -11,7 +11,7 @@ msgstr ""
 "Content-Transfer-Encoding: 8bit\n"
 "Plural-Forms: nplurals=1; plural=0;\n"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:52
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:57
 msgid "109 Game UDP excluded ports"
 msgstr "109 游戏 UDP 排除端口"
 
@@ -27,15 +27,15 @@ msgstr "自动将 DHCP 主机哈希分配至 29 个硬件 WRR 队列槽位（Q2�
 msgid "Comma-separated WAN interface names (up to 15, indexed 0-14; e.g. pppoe-wan,eth1). Set distinct gateway metrics first. Leave blank to disable and follow system routing / mwan3."
 msgstr "逗号分隔的 WAN 接口名（最多 15 个，序号从 0 到 14，例如 pppoe-wan,eth1）。填写前请为各接口设置不同网关跃点；留空则禁用并沿用系统路由 / mwan3。"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:125
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:130
 msgid "Comment / VIP (vip or 64)"
 msgstr "备注（填 vip 或 64 设为 VIP）"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:42
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:47
 msgid "Download speed (Mbit/s)"
 msgstr "下载总带宽 (Mbit/s)"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:113
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:118
 msgid "Download speed (kbit/s)"
 msgstr "下载限速 (kbit/s)"
 
@@ -45,12 +45,16 @@ msgid "EQoS"
 msgstr "网速控制"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:23
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:91
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:96
 msgid "Enable"
 msgstr "启用"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:69
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:72
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:43
+msgid "Enable independent TC soft rate limiting on br-lan for rate-limited devices, covering SSR+ proxy and non-HNAT software paths (Mode A: direct traffic stays on hardware Q31/Q63 while proxy traffic is shaped independently on br-lan; skipped when no devices are rate-limited, and automatically bypasses LAN-to-LAN and VIP/regular devices)."
+msgstr "在 br-lan 侧为限速设备启用独立 TC 软限速，覆盖走 SSR+ 代理及关闭 HNAT 时的流量（模式 A：直连仍走硬件 Q31/Q63，代理走 br-lan 独立限速；无限速设备时不挂载，且自动放行内网互访与 VIP/普通设备）。"
+
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:74
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:77
 msgid "Expecting space- or comma-separated port numbers (1-65535)"
 msgstr "请输入空格或逗号分隔的端口号（1-65535）"
 
@@ -62,7 +66,7 @@ msgstr "授予 luci-app-eqos 访问 UCI 配置的权限"
 msgid "Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited BE)."
 msgstr "硬件加速 QoS 服务（兼容 MediaTek HNAT + CAKE 四级优先级：VIP 绝对优先 > 109 游戏 UDP 优先 > WRR 公平队列 > 限速共享队列）。"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:95
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:100
 msgid "IPv4 address"
 msgstr "IPv4 地址"
 
@@ -70,7 +74,7 @@ msgstr "IPv4 地址"
 msgid "IPv6 hardware QoS"
 msgstr "启用 IPv6 硬件 QoS"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:105
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:110
 msgid "MAC address (IPv6 / VIP MAC)"
 msgstr "MAC 地址（IPv6 匹配，可选）"
 
@@ -78,38 +82,42 @@ msgstr "MAC 地址（IPv6 匹配，可选）"
 msgid "Multi-WAN load balance (IPv4)"
 msgstr "多 WAN 负载均衡（仅 IPv4）"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:85
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:90
 msgid "Per-device VIP, rate limit and WAN binding (HNAT QoS)"
 msgstr "设备 VIP、限速与出口绑定（硬件 QoS）"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:86
-msgid "Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 & CAKE Tin 7; (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared Q31/Q63 using max rate per direction (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33. Unit for per-device limits is kbit/s (0 = unlimited)."
-msgstr "裁决优先级：(1) 手动 VIP（备注填 vip 或 64，不区分大小写）→ SP Q0/Q32 与 CAKE Tin 7；(2) 手动限速（速率 > 0，覆盖内置静态 VIP 与 109）→ 限速方向进共享队列 Q31/Q63（取所有限速行同方向最大值，某方向填 0 表示该方向不限速）；(3) 内置静态 VIP 192.168.110–119.10–39 → SP Q0/Q32；(4) 内置 192.168.109.0/24 游戏 UDP → SP Q1/Q33。设备限速单位为 kbit/s（0 = 不限速）。"
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:91
+msgid "Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 (80% cap) & CAKE Tin 7 (80% elastic threshold); (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared hardware Q31/Q63 for direct traffic (max rate per direction) plus independent per-IP br-lan TC shaping for proxy/soft-path traffic when enabled (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33 (10% cap, min 5 Mbit/s). Unit for per-device limits is kbit/s (0 = unlimited)."
+msgstr "裁决优先级：(1) 手动 VIP（备注填 vip 或 64，不区分大小写）→ 硬件 SP Q0/Q32（80% 上限）与 CAKE Tin 7（80% 弹性优先阈值）；(2) 手动限速（速率 > 0，覆盖内置静态 VIP 与 109）→ 直连流量进共享硬件队列 Q31/Q63（取所有限速行同方向最大值），代理/软路径流量由 br-lan TC 按设备独立限速（启用时生效，某方向填 0 表示该方向不限速）；(3) 内置静态 VIP 192.168.110–119.10–39 → SP Q0/Q32；(4) 内置 192.168.109.0/24 游戏 UDP → SP Q1/Q33（10% 上限，保底 ≥ 5 Mbit/s）。设备限速单位为 kbit/s（0 = 不限速）。"
+
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:42
+msgid "Proxy / soft-path rate limit (br-lan TC)"
+msgstr "代理/软路径限速（br-lan TC）"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:37
 msgid "Smart hardware fair queue (WRR)"
 msgstr "智能硬件公平队列（WRR）"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:43
-msgid "Total WRR download bandwidth cap (sch3) for regular and rate-limited queues. Does not cap VIP (Q32) or 109 Game UDP (Q33)."
-msgstr "普通队列与限速队列的 WRR 下载总上限（sch3），不限制 VIP（Q32）与 109 游戏 UDP（Q33）。"
-
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:48
-msgid "Total WRR upload bandwidth cap (sch2) for regular and rate-limited queues. Does not cap VIP (Q0) or 109 Game UDP (Q1)."
-msgstr "普通队列与限速队列的 WRR 上传总上限（sch2），不限制 VIP（Q0）与 109 游戏 UDP（Q1）。"
+msgid "Total download bandwidth cap (100% for WRR sch3 regular/rate-limited queues; VIP SP Q32 capped at 80%, 109 Game UDP SP Q33 capped at 10% with a 5 Mbit/s floor to prevent starving normal devices; CAKE Tin 7 elastic priority threshold 80%)."
+msgstr "下载总带宽参考值：普通/限速 WRR 调度器（sch3）上限 100%；VIP 硬件队列（Q32）上限 80%、109 游戏 UDP 队列（Q33）上限 10%（保底 ≥ 5 Mbit/s），留出生命线带宽防止饿死普通设备；CAKE Tin 7 弹性优先阈值 80%。"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:53
+msgid "Total upload bandwidth cap (100% for WRR sch2 regular/rate-limited queues; VIP SP Q0 capped at 80%, 109 Game UDP SP Q1 capped at 10% with a 5 Mbit/s floor to prevent starving normal devices; CAKE Tin 7 elastic priority threshold 80%)."
+msgstr "上传总带宽参考值：普通/限速 WRR 调度器（sch2）上限 100%；VIP 硬件队列（Q0）上限 80%、109 游戏 UDP 队列（Q1）上限 10%（保底 ≥ 5 Mbit/s），留出生命线带宽防止饿死普通设备；CAKE Tin 7 弹性优先阈值 80%。"
+
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:58
 msgid "UDP ports excluded from 192.168.109.0/24 Game SP queue (Q1/Q33) and demoted to WRR (e.g. QUIC/HTTP3). Space- or comma-separated; leave blank to exclude none."
 msgstr "从 192.168.109.0/24 游戏优先队列（Q1/Q33）中排除并降回 WRR 的 UDP 端口（如 QUIC/HTTP3）。空格或逗号分隔，留空表示不排除任何端口。"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:47
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:52
 msgid "Upload speed (Mbit/s)"
 msgstr "上传总带宽 (Mbit/s)"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:119
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:124
 msgid "Upload speed (kbit/s)"
 msgstr "上传限速 (kbit/s)"
 
-#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:129
+#: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:134
 msgid "WAN index (0-14, optional)"
 msgstr "指定出口序号（0–14，留空按默认/均衡）"

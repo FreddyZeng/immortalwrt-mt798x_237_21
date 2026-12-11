@@ -39,13 +39,18 @@ return view.extend({
 		o.default = o.disabled;
 		o.rmempty = false;
 
+		o = s.option(form.Flag, 'lan_tc_enabled', _('Proxy / soft-path rate limit (br-lan TC)'),
+			_('Enable independent TC soft rate limiting on br-lan for rate-limited devices, covering SSR+ proxy and non-HNAT software paths (Mode A: direct traffic stays on hardware Q31/Q63 while proxy traffic is shaped independently on br-lan; skipped when no devices are rate-limited, and automatically bypasses LAN-to-LAN and VIP/regular devices).'));
+		o.default = o.enabled;
+		o.rmempty = false;
+
 		o = s.option(form.Value, 'download', _('Download speed (Mbit/s)'),
-			_('Total WRR download bandwidth cap (sch3) for regular and rate-limited queues. Does not cap VIP (Q32) or 109 Game UDP (Q33).'));
+			_('Total download bandwidth cap (100% for WRR sch3 regular/rate-limited queues; VIP SP Q32 capped at 80%, 109 Game UDP SP Q33 capped at 10% with a 5 Mbit/s floor to prevent starving normal devices; CAKE Tin 7 elastic priority threshold 80%).'));
 		o.datatype = 'and(uinteger,min(1))';
 		o.rmempty = false;
 
 		o = s.option(form.Value, 'upload', _('Upload speed (Mbit/s)'),
-			_('Total WRR upload bandwidth cap (sch2) for regular and rate-limited queues. Does not cap VIP (Q0) or 109 Game UDP (Q1).'));
+			_('Total upload bandwidth cap (100% for WRR sch2 regular/rate-limited queues; VIP SP Q0 capped at 80%, 109 Game UDP SP Q1 capped at 10% with a 5 Mbit/s floor to prevent starving normal devices; CAKE Tin 7 elastic priority threshold 80%).'));
 		o.datatype = 'and(uinteger,min(1))';
 		o.rmempty = false;
 
@@ -83,7 +88,7 @@ return view.extend({
 
 		s = m.section(form.TableSection, 'device',
 			_('Per-device VIP, rate limit and WAN binding (HNAT QoS)'),
-			_('Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 & CAKE Tin 7; (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared Q31/Q63 using max rate per direction (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33. Unit for per-device limits is kbit/s (0 = unlimited).'));
+			_('Priority order: (1) Explicit VIP (comment = vip or 64, case-insensitive) -> SP Q0/Q32 (80% cap) & CAKE Tin 7 (80% elastic threshold); (2) Explicit rate limit (rate > 0, overrides static VIP & 109) -> shared hardware Q31/Q63 for direct traffic (max rate per direction) plus independent per-IP br-lan TC shaping for proxy/soft-path traffic when enabled (0 = unlimited on that direction); (3) Built-in static VIP 192.168.110-119.10-39 -> SP Q0/Q32; (4) Built-in 192.168.109.0/24 Game UDP -> SP Q1/Q33 (10% cap, min 5 Mbit/s). Unit for per-device limits is kbit/s (0 = unlimited).'));
 		s.addremove = true;
 		s.anonymous = true;
 		s.sortable = true;

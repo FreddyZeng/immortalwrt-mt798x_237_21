@@ -5,11 +5,11 @@
 #  IPv4 队列分配规则
 # ═══════════════════════════════════════════════════════════════
 #
-# SP 专属队列（Strict Priority，最高优先级，零共享）：
-#   Q0  (DSCP=0 ) : VIP 上传 SP EF  — 仅 VIP 设备占用
-#   Q32 (DSCP=32) : VIP 下载 SP EF  — 仅 VIP 设备占用
-#   Q1  (DSCP=1 ) : 游戏上传 SP EF  — 109.x 子网 UDP（排除 443/80 等大流端口）
-#   Q33 (DSCP=33) : 游戏下载 SP EF  — 109.x 子网 UDP（排除 443/80 等大流端口）
+# SP 专属队列（Strict Priority，最高优先级，零共享；按总带宽防饿死封顶）：
+#   Q0  (DSCP=0 ) : VIP 上传 SP EF  — 仅 VIP 设备占用（上限 80%）
+#   Q32 (DSCP=32) : VIP 下载 SP EF  — 仅 VIP 设备占用（上限 80%）
+#   Q1  (DSCP=1 ) : 游戏上传 SP EF  — 109.x 子网 UDP（上限 10%，保底 ≥ 5M，不超总带宽）
+#   Q33 (DSCP=33) : 游戏下载 SP EF  — 109.x 子网 UDP（上限 10%，保底 ≥ 5M，不超总带宽）
 #
 # WRR 普通槽（per-user 隔离，AF41）：
 #   Q2-Q30  (DSCP=2-30 ) : 上传 WRR sch2 — 29 个用户 hash 槽
@@ -26,7 +26,9 @@
 #   下载：ebtables  -p ipv6 -d MAC -j mark --mark-and 0xffffffc0 / --mark-or {32|34-62|63}
 #   VIP MAC 同步至 /sys/module/mtk_eqos_policy/parameters/vip_macs 供 HNAT & CAKE 识别。
 
-rl_max_file="/tmp/rl_max_rates"
+HNAT_DEBUGFS="${EQOS_HNAT_DEBUGFS:-/sys/kernel/debug/hnat}"
+rl_max_file="${EQOS_RL_MAX_FILE:-/tmp/rl_max_rates}"
+firewall_user="${EQOS_FIREWALL_USER:-/etc/firewall.user}"
 
 ip6tables() {
     command ip6tables -w 10 "$@"
@@ -65,17 +67,17 @@ update_rl_hw_rate() {
     # Q31: 上传限速队列（sch2），配置硬件 max_rate shaper
     # 若所有限速设备上传均为 0（不限上传），保持 max_en=0（不设队列上限，沿用 sch2 总带宽）
     if [ "$max_up" -gt 0 ]; then
-        echo 2 0 0 1 "$max_up" 4 4 > /sys/kernel/debug/hnat/qdma_txq31 || return 1
+        echo 2 0 0 1 "$max_up" 4 4 > "$HNAT_DEBUGFS/qdma_txq31" || return 1
     else
-        echo 2 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq31 || return 1
+        echo 2 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq31" || return 1
     fi
 
     # Q63: 下载限速队列（sch3），配置硬件 max_rate shaper
     # 若所有限速设备下载均为 0（不限下载），保持 max_en=0（不设队列上限，沿用 sch3 总带宽）
     if [ "$max_dl" -gt 0 ]; then
-        echo 3 0 0 1 "$max_dl" 4 4 > /sys/kernel/debug/hnat/qdma_txq63 || return 1
+        echo 3 0 0 1 "$max_dl" 4 4 > "$HNAT_DEBUGFS/qdma_txq63" || return 1
     else
-        echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq63 || return 1
+        echo 3 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq63" || return 1
     fi
 }
 
@@ -108,61 +110,91 @@ stop_queues() {
         while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
     fi
     local rc=0
-    echo 0 > /sys/kernel/debug/hnat/qos_toggle || rc=1
-    if grep -qF "/etc/init.d/eqos start" /etc/firewall.user 2>/dev/null; then
-        sed -i '/\/etc\/init.d\/eqos start/d' /etc/firewall.user
+    echo 0 > "$HNAT_DEBUGFS/qos_toggle" || rc=1
+    if grep -qF "/etc/init.d/eqos start" "$firewall_user" 2>/dev/null; then
+        sed -i '/\/etc\/init.d\/eqos start/d' "$firewall_user"
     fi
-    echo "10 0" > /sys/kernel/debug/hnat/hnat_setting || rc=1
-    echo "11 30" > /sys/kernel/debug/hnat/hnat_setting || rc=1
+    echo "10 0" > "$HNAT_DEBUGFS/hnat_setting" || rc=1
+    echo "11 30" > "$HNAT_DEBUGFS/hnat_setting" || rc=1
     for i in $(seq 0 31); do
-        echo 0 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i || rc=1
+        echo 0 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || rc=1
     done
     for i in $(seq 32 63); do
-        echo 1 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i || rc=1
+        echo 1 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || rc=1
     done
-    echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch0 || rc=1
-    echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch1 || rc=1
-    echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch2 || rc=1
-    echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch3 || rc=1
+    echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch0" || rc=1
+    echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch1" || rc=1
+    echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch2" || rc=1
+    echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch3" || rc=1
     return "$rc"
 }
 
 start_queues() {
-    # sch0: Strict Priority for upload  (Q0=VIP, Q1=game → absolute priority)
-    echo 1 sp 10000000 > /sys/kernel/debug/hnat/qdma_sch0 || return 1
-    # sch1: Strict Priority for download (Q32=VIP, Q33=game → absolute priority)
-    echo 1 sp 10000000 > /sys/kernel/debug/hnat/qdma_sch1 || return 1
+    local dl_rate="${1:-0}" up_rate="${2:-0}"
+    local up_total vip_up game_up dl_total vip_dl game_dl
 
-    # Q0:  VIP upload  SP → sch0, no rate limit
-    echo 0 0 0 0 0 0 0 > /sys/kernel/debug/hnat/qdma_txq0 || return 1
-    # Q1:  Game upload SP → sch0, no rate limit
-    echo 0 0 0 0 0 0 0 > /sys/kernel/debug/hnat/qdma_txq1 || return 1
+    dl_rate="$(printf '%s' "$dl_rate" | sed 's/^0*\([0-9]\)/\1/')"
+    up_rate="$(printf '%s' "$up_rate" | sed 's/^0*\([0-9]\)/\1/')"
+    [ -n "$dl_rate" ] || dl_rate=0
+    [ -n "$up_rate" ] || up_rate=0
+
+    # sch0/sch1: Strict Priority kept uncapped (10000000) so Q0/Q32 cannot drain
+    # a shared scheduler bucket and starve Q1/Q33; per-queue caps below protect
+    # normal WRR traffic from starvation.
+    echo 1 sp 10000000 > "$HNAT_DEBUGFS/qdma_sch0" || return 1
+    echo 1 sp 10000000 > "$HNAT_DEBUGFS/qdma_sch1" || return 1
+
+    # Q0 (VIP upload): 80% cap; Q1 (109 Game upload): 10% cap (floor 5000 kbps, <= 100%).
+    if [ "$up_rate" -gt 0 ]; then
+        up_total=$((up_rate * 1000))
+        vip_up=$((up_rate * 800))
+        game_up=$((up_rate * 100))
+        [ "$game_up" -lt 5000 ] && game_up=5000
+        [ "$game_up" -gt "$up_total" ] && game_up="$up_total"
+        echo 0 0 0 1 "$vip_up" 0 0 > "$HNAT_DEBUGFS/qdma_txq0" || return 1
+        echo 0 0 0 1 "$game_up" 0 0 > "$HNAT_DEBUGFS/qdma_txq1" || return 1
+    else
+        echo 0 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq0" || return 1
+        echo 0 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq1" || return 1
+    fi
     # Q2-Q30: WRR per-user upload → sch2 (AF41, normal priority)
     for i in $(seq 2 30); do
-        echo 2 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i || return 1
+        echo 2 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || return 1
     done
     # Q31: Rate-limited upload WRR → sch2 (lower priority than VIP/game)
-    echo 2 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq31 || return 1
-    # Q32: VIP download  SP → sch1, no rate limit
-    echo 1 0 0 0 0 0 0 > /sys/kernel/debug/hnat/qdma_txq32 || return 1
-    # Q33: Game download SP → sch1, no rate limit
-    echo 1 0 0 0 0 0 0 > /sys/kernel/debug/hnat/qdma_txq33 || return 1
+    echo 2 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq31" || return 1
+
+    # Q32 (VIP download): 80% cap; Q33 (109 Game download): 10% cap (floor 5000 kbps, <= 100%).
+    if [ "$dl_rate" -gt 0 ]; then
+        dl_total=$((dl_rate * 1000))
+        vip_dl=$((dl_rate * 800))
+        game_dl=$((dl_rate * 100))
+        [ "$game_dl" -lt 5000 ] && game_dl=5000
+        [ "$game_dl" -gt "$dl_total" ] && game_dl="$dl_total"
+        echo 1 0 0 1 "$vip_dl" 0 0 > "$HNAT_DEBUGFS/qdma_txq32" || return 1
+        echo 1 0 0 1 "$game_dl" 0 0 > "$HNAT_DEBUGFS/qdma_txq33" || return 1
+    else
+        echo 1 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq32" || return 1
+        echo 1 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq33" || return 1
+    fi
     # Q34-Q62: WRR per-user download → sch3 (AF41, normal priority)
     for i in $(seq 34 62); do
-        echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq$i || return 1
+        echo 3 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || return 1
     done
     # Q63: Rate-limited download WRR → sch3 (lower priority than VIP/game)
-    echo 3 0 0 0 0 4 4 > /sys/kernel/debug/hnat/qdma_txq63 || return 1
+    echo 3 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq63" || return 1
 
-    echo "11 5" > /sys/kernel/debug/hnat/hnat_setting || return 1
-    if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate)" != "5" ]; then
-        uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
-        uci -q commit "turboacc"
+    echo "11 5" > "$HNAT_DEBUGFS/hnat_setting" || return 1
+    if command -v uci >/dev/null 2>&1; then
+        if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate)" != "5" ]; then
+            uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
+            uci -q commit "turboacc"
+        fi
     fi
-    if ! grep -qxF "/etc/init.d/eqos start" /etc/firewall.user 2>/dev/null; then
-        echo "/etc/init.d/eqos start" >> /etc/firewall.user
+    if ! grep -qxF "/etc/init.d/eqos start" "$firewall_user" 2>/dev/null; then
+        echo "/etc/init.d/eqos start" >> "$firewall_user"
     fi
-    echo "10 1" > /sys/kernel/debug/hnat/hnat_setting || return 1
+    echo "10 1" > "$HNAT_DEBUGFS/hnat_setting" || return 1
 }
 
 case "$1" in
@@ -173,18 +205,22 @@ case "$1" in
 
     "start")
         rm -f "$rl_max_file"
-        start_queues || exit 1
+        dl_arg="$(printf '%s' "${2:-0}" | sed 's/^0*\([0-9]\)/\1/')"
+        up_arg="$(printf '%s' "${3:-0}" | sed 's/^0*\([0-9]\)/\1/')"
+        [ -n "$dl_arg" ] || dl_arg=0
+        [ -n "$up_arg" ] || up_arg=0
+        start_queues "$dl_arg" "$up_arg" || exit 1
         # sch2: WRR for upload  (Q2-Q30 per-user, Q31 rate-limited WRR BE)
-        if [ "${3:-0}" -gt 0 ]; then
-            echo 1 wrr $((${3}*1000)) > /sys/kernel/debug/hnat/qdma_sch2 || exit 1
+        if [ "$up_arg" -gt 0 ]; then
+            echo 1 wrr $((up_arg * 1000)) > "$HNAT_DEBUGFS/qdma_sch2" || exit 1
         else
-            echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch2 || exit 1
+            echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch2" || exit 1
         fi
         # sch3: WRR for download (Q34-Q62 per-user, Q63 rate-limited WRR BE)
-        if [ "${2:-0}" -gt 0 ]; then
-            echo 1 wrr $((${2}*1000)) > /sys/kernel/debug/hnat/qdma_sch3 || exit 1
+        if [ "$dl_arg" -gt 0 ]; then
+            echo 1 wrr $((dl_arg * 1000)) > "$HNAT_DEBUGFS/qdma_sch3" || exit 1
         else
-            echo 0 wrr 10000000 > /sys/kernel/debug/hnat/qdma_sch3 || exit 1
+            echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch3" || exit 1
         fi
         ;;
 
@@ -232,8 +268,8 @@ case "$1" in
         echo "  add ip dl_kbps up_kbps [64|vip] [mac] [ipv6]"
         echo ""
         echo "Queue layout:"
-        echo "  Q0/Q32  : VIP SP        (static 192.168.11x.10-39 OR comment=64/vip)"
-        echo "  Q1/Q33  : Game SP       (109.x UDP excluding bulk ports)"
+        echo "  Q0/Q32  : VIP SP        (static 192.168.11x.10-39 OR comment=64/vip; 80% cap)"
+        echo "  Q1/Q33  : Game SP       (109.x UDP excluding bulk ports; 10% cap, min 5M)"
         echo "  Q2-Q30/Q34-Q62: WRR AF41 per-user (eqos add rates=0, or eqos-dhcp.sh)"
         echo "  Q31/Q63 : Rate-limit WRR BE (all rate-limited devices share)"
         echo "            hw max_rate = max(all up) for Q31, max(all dl) for Q63"

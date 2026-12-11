@@ -1,11 +1,16 @@
-# Global WRR bandwidth unit is Mbit/s (caps regular + rate-limited sch2/sch3 only;
-# does not cap VIP Q0/Q32 or 109 Game UDP Q1/Q33).
+# Global bandwidth unit is Mbit/s: 100% cap for WRR sch2/sch3 (regular +
+# rate-limited), 80% cap for VIP SP Q0/Q32, and 10% cap (floor 5 Mbit/s,
+# clamped to 100%) for 109 Game UDP SP Q1/Q33 to prevent starvation.
 # game_udp_exclude_ports: space- or comma-separated UDP ports excluded from
 # 192.168.109.0/24 Game SP queue; set to 'none' or '' to exclude no ports.
+# lan_tc_enabled: Mode A parallel dual-channel shaping on br-lan/ifb4eqos so
+# SSR+ proxy and non-HNAT software paths also enforce per-device rate limits
+# (skipped when no devices are rate-limited; bypasses LAN-to-LAN & VIP/regular).
 config eqos 'config'
 	option enabled      0
 	option download     100
 	option upload       20
+	option lan_tc_enabled 1
 	option game_udp_exclude_ports '443 80'
 
 # Per-device rate limit example (unit is kbit/s; 0 = unlimited on that direction).
