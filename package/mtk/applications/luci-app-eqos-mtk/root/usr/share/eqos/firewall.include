@@ -1,0 +1,18 @@
+#!/bin/sh
+# Restore EQoS iptables/ip6tables chains after firewall start/reload if missing.
+
+[ "$(uci -q get eqos.config.enabled 2>/dev/null)" = "1" ] || exit 0
+
+need_reload=0
+if ! iptables -w 10 -t mangle -C FORWARD -j eqos >/dev/null 2>&1; then
+	need_reload=1
+elif [ "$(uci -q get eqos.config.ipv6enabled 2>/dev/null)" = "1" ] &&
+     command -v ip6tables >/dev/null 2>&1 &&
+     ! ip6tables -w 10 -t mangle -C FORWARD -j eqos >/dev/null 2>&1; then
+	need_reload=1
+fi
+
+if [ "$need_reload" = "1" ]; then
+	/etc/init.d/eqos reload >/dev/null 2>&1
+fi
+exit 0

@@ -1032,7 +1032,7 @@ mtk_hnat_ipv6_nf_pre_routing(void *priv, struct sk_buff *skb,
 
 	if (!IS_WHNAT(state->in) && IS_EXT(state->in) && IS_SPACE_AVAILABLE_HEAD(skb)) {
 		hnat_set_head_frags(state, skb, 0, hnat_set_alg);
-		hnat_set_head_frags(state, skb, HNAT_MAGIC_TAG, hnat_set_alg);
+		hnat_set_head_frags(state, skb, HNAT_MAGIC_TAG, hnat_set_tag);
 	}
 
 	if (!is_magic_tag_valid(skb))
@@ -1131,7 +1131,7 @@ mtk_hnat_ipv4_nf_pre_routing(void *priv, struct sk_buff *skb,
 
 	if (!IS_WHNAT(state->in) && IS_EXT(state->in) && IS_SPACE_AVAILABLE_HEAD(skb)) {
 		hnat_set_head_frags(state, skb, 0, hnat_set_alg);
-		hnat_set_head_frags(state, skb, HNAT_MAGIC_TAG, hnat_set_alg);
+		hnat_set_head_frags(state, skb, HNAT_MAGIC_TAG, hnat_set_tag);
 	}
 
 	if (!is_magic_tag_valid(skb))
@@ -1194,7 +1194,7 @@ mtk_hnat_br_nf_local_in(void *priv, struct sk_buff *skb,
 	
 	if (!IS_WHNAT(state->in) && IS_EXT(state->in) && IS_SPACE_AVAILABLE_HEAD(skb)) {
 		hnat_set_head_frags(state, skb, 0, hnat_set_alg);
-		hnat_set_head_frags(state, skb, HNAT_MAGIC_TAG, hnat_set_alg);
+		hnat_set_head_frags(state, skb, HNAT_MAGIC_TAG, hnat_set_tag);
 	}
 
 	if (!is_magic_tag_valid(skb))
@@ -1490,7 +1490,7 @@ static inline void hnat_eqos_count_qid(u32 qid)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_vip_up_q0);
 	else if (qid == 1)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_game_up_q1);
-	else if (qid >= 2 && qid <= 30)
+	else if (qid >= 2 && qid <= 29)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_wrr_up);
 	else if (qid == 31 || qid == 63)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_limited);
@@ -1498,8 +1498,80 @@ static inline void hnat_eqos_count_qid(u32 qid)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_vip_dn_q32);
 	else if (qid == 33)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_game_dn_q33);
-	else if (qid >= 34 && qid <= 62)
+	else if (qid >= 34 && qid <= 61)
 		atomic64_inc(&hnat_priv->eqos_stats.bind_wrr_dn);
+}
+
+static inline u8 hnat_eqos_clean_dscp(u32 qid, u8 ecn)
+{
+	/* Re-mark internal EQoS QID DSCP to wire-safe DiffServ values:
+	 *   Q0 / Q32 (VIP), Q1 / Q33 (109 Game) -> EF  (DSCP 46, 0xB8)
+	 *   Q2-Q29 / Q34-Q61 (WRR), Q30/Q62     -> BE  (DSCP 0,  0x00 -> CAKE Tin 2 90%, Wi-Fi AC_BE)
+	 *   Q31 / Q63 (Rate-limited)            -> CS1 (DSCP 8,  0x20 -> CAKE Tin 0 Bulk, Wi-Fi AC_BK)
+	 */
+	if (qid == 0 || qid == 1 || qid == 32 || qid == 33)
+		return 0xB8 | ecn;
+	if (qid == 31 || qid == 63)
+		return 0x20 | ecn;
+	return 0x00 | ecn;
+}
+
+static void hnat_eqos_clean_skb_dscp(struct sk_buff *skb)
+{
+	struct iphdr _iph;
+	const struct iphdr *iph;
+	int nhoff;
+	u8 orig_tos, ecn, dscp_qid, new_tos;
+
+	if (!IS_HQOS_MODE || !hnat_priv->dscp_en ||
+	    skb->protocol != htons(ETH_P_IP) || skb->sk || skb_shared(skb))
+		return;
+
+	nhoff = skb_network_offset(skb);
+	if (nhoff < 0)
+		return;
+
+	iph = skb_header_pointer(skb, nhoff, sizeof(_iph), &_iph);
+	if (!iph || iph->version != 4 || iph->ihl < 5)
+		return;
+
+	orig_tos = iph->tos;
+	ecn = orig_tos & 0x03;
+	dscp_qid = orig_tos >> 2;
+
+	if (dscp_qid == 0) {
+		enum mtk_eqos_traffic traffic;
+		struct nf_conn *ct;
+		enum ip_conntrack_info ctinfo;
+		const struct mtk_eqos_policy *policy;
+
+		rcu_read_lock();
+		policy = mtk_eqos_ipv4_policy();
+		traffic = mtk_eqos_ipv4_classify(policy, iph->saddr);
+		ct = nf_ct_get(skb, &ctinfo);
+		if (ct && nf_ct_l3num(ct) == NFPROTO_IPV4) {
+			const struct nf_conntrack_tuple *orig =
+				nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+			const struct nf_conntrack_tuple *reply =
+				nf_ct_tuple(ct, IP_CT_DIR_REPLY);
+
+			traffic = max(traffic,
+				      mtk_eqos_ipv4_classify(policy, orig->src.u3.ip));
+			traffic = max(traffic,
+				      mtk_eqos_ipv4_classify(policy, reply->src.u3.ip));
+		}
+		rcu_read_unlock();
+
+		new_tos = (traffic == MTK_EQOS_VIP) ? (0xB8 | ecn) : (0x00 | ecn);
+	} else {
+		new_tos = hnat_eqos_clean_dscp(dscp_qid, ecn);
+	}
+
+	if (new_tos == orig_tos)
+		return;
+
+	if (!skb_ensure_writable(skb, nhoff + sizeof(struct iphdr)))
+		ipv4_change_dsfield(ip_hdr(skb), 0x03, new_tos & 0xfc);
 }
 
 static unsigned int skb_to_hnat_info(struct sk_buff *skb,
@@ -1529,7 +1601,9 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 	ct = nf_ct_get(skb, &ctinfo);
 	
 
-	if (ipv6_hdr(skb)->nexthdr == NEXTHDR_IPIP)
+	if (skb->protocol == htons(ETH_P_IPV6) &&
+	    skb_headroom(skb) >= ETH_HLEN &&
+	    ipv6_hdr(skb)->nexthdr == NEXTHDR_IPIP)
 		/* point to ethernet header for DS-Lite and MapE */
 		eth = (struct ethhdr *)(skb->data - ETH_HLEN);
 	else
@@ -1951,12 +2025,15 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 				atomic64_inc(&hnat_priv->eqos_stats.bind_non_vip_q0_prevented);
 			}
 		} else if (qid == 0) {
-			if (src_mac_vip) {
+			bool v6_vip_mark = (skb->mark & MTK_EQOS_IPV6_VIP_MARK) != 0;
+
+			if (wan_egress && (src_mac_vip || v6_vip_mark)) {
 				qid = 0;
-			} else if (!wan_egress && eth &&
-				   skb_mac_header_was_set(skb) &&
-				   skb_mac_header(skb) + ETH_HLEN <= skb_network_header(skb) &&
-				   mtk_eqos_mac_is_vip(eth->h_dest)) {
+			} else if (!wan_egress &&
+				   (v6_vip_mark ||
+				    (eth && skb_mac_header_was_set(skb) &&
+				     skb_mac_header(skb) + ETH_HLEN <= skb_network_header(skb) &&
+				     mtk_eqos_mac_is_vip(eth->h_dest)))) {
 				qid = 32;
 			} else {
 				qid = wan_egress ? 2 : 34;
@@ -2016,24 +2093,17 @@ static unsigned int skb_to_hnat_info(struct sk_buff *skb,
 		 * preserving the low 2-bit ECN field so internal QIDs never
 		 * leak onto WAN or LAN wires.
 		 *
-		 * qid  0 / 32   : VIP device                -> EF   (0xB8 | ecn)
-		 * qid  1 / 33   : 109 UDP gaming            -> EF   (0xB8 | ecn)
-		 * qid  2-30/34-62: per-user hash WRR        -> AF41 (0x88 | ecn)
-		 * qid  31 / 63  : rate-limited device       -> BE   (0x00 | ecn)
+		 * qid  0 / 32     : VIP device          -> EF  (0xB8 | ecn)
+		 * qid  1 / 33     : 109 UDP gaming      -> EF  (0xB8 | ecn)
+		 * qid  2-29/34-61 : WRR (Q30/Q62 resv)  -> BE  (0x00 | ecn -> CAKE Tin 2 90%)
+		 * qid  31 / 63    : rate-limited device -> CS1 (0x20 | ecn -> CAKE Tin 0 Bulk, Wi-Fi AC_BK)
 		 */
 		if (IS_HQOS_MODE && hnat_priv->dscp_en) {
 			__be32 _sip = htonl(foe->ipv4_hnapt.sip);
 			__be32 _dip = htonl(foe->ipv4_hnapt.dip);
 
 			hnat_eqos_count_qid(qid);
-			if (qid == 0 || qid == 1 || qid == 32 || qid == 33) {
-				entry.ipv4_hnapt.iblk2.dscp = 0xB8 | ecn;
-			} else if ((qid >= 2 && qid <= 30) ||
-				   (qid >= 34 && qid <= 62)) {
-				entry.ipv4_hnapt.iblk2.dscp = 0x88 | ecn;
-			} else {
-				entry.ipv4_hnapt.iblk2.dscp = 0x00 | ecn;
-			}
+			entry.ipv4_hnapt.iblk2.dscp = hnat_eqos_clean_dscp(qid, ecn);
 			pr_debug("[HNAT-EQOS] qid=%u fqos=%u src=%pI4 dst=%pI4 "
 				 "udp=%u tos=0x%02x->0x%02x foe=%u\n",
 				 qid, entry.ipv4_hnapt.iblk2.fqos,
@@ -2439,8 +2509,16 @@ static unsigned int mtk_hnat_accel_type(struct sk_buff *skb)
 
 	/* rcu_read_lock()ed by nf_hook_slow */
 	help = nfct_help(ct);
-	if (help && rcu_dereference(help->helper))
-		return 0;
+	if (help) {
+		const struct nf_conntrack_helper *helper = rcu_dereference(help->helper);
+
+		/* BCM-NAT full-cone UDP helper never inspects/rewrites payload;
+		 * HNAT keepalive duplicates still traverse ipv4_confirm ->
+		 * bcm_nat_help() to recreate the expectation if it ever expires.
+		 */
+		if (helper && strcmp(helper->name, "BCM-NAT") != 0)
+			return 0;
+	}
 
 	return 1;
 }
@@ -2592,6 +2670,7 @@ static unsigned int mtk_hnat_nf_post_routing(
 
 	#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
 	if (!IS_WHNAT(out) && IS_EXT(out) && FROM_WED(skb))
+		return 0;
 	#endif
 
  
@@ -2607,7 +2686,7 @@ static unsigned int mtk_hnat_nf_post_routing(
 		if (entry_hnat_is_bound(entry))
 			break;
 
-		if (fn && !mtk_hnat_accel_type(skb))
+		if (!mtk_hnat_accel_type(skb))
 			break;
 
 		/* Snapshot ingress client source MAC before fn() rewrites L2. */
@@ -2625,7 +2704,7 @@ static unsigned int mtk_hnat_nf_post_routing(
 		break;
 	}
 	case HIT_BIND_KEEPALIVE_DUP_OLD_HDR:
-		if (fn && !mtk_hnat_accel_type(skb))
+		if (!mtk_hnat_accel_type(skb))
 			break;
 
 		if (mtk_hnat_keepalive(skb, entry)) {
@@ -2754,8 +2833,15 @@ mtk_hnat_ipv4_nf_post_routing(void *priv, struct sk_buff *skb,
 	post_routing_print(skb, state->in, state->out, __func__);
 
 	if (!mtk_hnat_nf_post_routing(skb, state->out, hnat_ipv4_get_nexthop,
-				      __func__))
+				      __func__)) {
+		/* Clean internal QID DSCP on non-bridge egress (WAN/VLAN/PPPoE/VPN).
+		 * Bridge egress (br-lan) defers cleaning until mtk_hnat_br_nf_local_out()
+		 * so WAN->LAN HNAT binding still observes the internal QID DSCP.
+		 */
+		if (!IS_BR(state->out))
+			hnat_eqos_clean_skb_dscp(skb);
 		return NF_ACCEPT;
+	}
 
 drop:
 	if (skb)
@@ -2826,8 +2912,10 @@ mtk_hnat_br_nf_local_out(void *priv, struct sk_buff *skb,
 
 	post_routing_print(skb, state->in, state->out, __func__);
 
-	if (!mtk_hnat_nf_post_routing(skb, state->out, 0, __func__))
+	if (!mtk_hnat_nf_post_routing(skb, state->out, 0, __func__)) {
+		hnat_eqos_clean_skb_dscp(skb);
 		return NF_ACCEPT;
+	}
 
 drop:
 	if (skb)

@@ -30,7 +30,7 @@ eqos_dhcp_rules() {
 
 	while read -r ip mac; do
 		hex="$(echo "$mac" | tr -d :)"
-		mark=$((0x$hex % 29 + 2))
+		mark=$((0x$hex % 28 + 2))
 		printf '%s %s %s\n' "$ip" "$mac" "$mark"
 	done < "$leases" > "$pairs" || return 1
 
@@ -65,8 +65,8 @@ eqos_dhcp_rules() {
 			local v6_cnt v6_jump=""
 			if ! ip6tables -t mangle -C eqos -j eqos_dhcp 2>/dev/null; then
 				v6_cnt="$(ip6tables -t mangle -S eqos 2>/dev/null | grep -c '^-A eqos ' || true)"
-				if [ "${v6_cnt:-0}" -ge 3 ]; then
-					v6_jump='-I eqos 4 -j eqos_dhcp'
+				if [ "${v6_cnt:-0}" -ge 5 ]; then
+					v6_jump='-I eqos 6 -j eqos_dhcp'
 				else
 					v6_jump='-A eqos -j eqos_dhcp'
 				fi
@@ -99,6 +99,16 @@ eqos_dhcp_rules() {
 	dhcp_previous="$EQOS_STATE/dhcp-applied"
 	[ -f "$dhcp_previous" ] || dhcp_previous=/dev/null
 	eqos_rebind_ipv4 "$(eqos_changed_addrs "$dhcp_previous" "$pairs")" || return 1
+	if [ "$ipv6" = 1 ]; then
+		eqos_rebind_macs "$(awk '
+			FILENAME == ARGV[1] { old[$2] = $3; next }
+			{ new[$2] = $3 }
+			END {
+				for (m in old) if (old[m] != new[m]) print m
+				for (m in new) if (!(m in old)) print m
+			}
+		' "$dhcp_previous" "$pairs")" || return 1
+	fi
 	mv -f "$pairs" "$EQOS_STATE/dhcp-applied" || return 1
 	log_debug "DHCP policy applied (leases=$(wc -l < "$EQOS_STATE/dhcp-applied"))"
 }

@@ -700,6 +700,7 @@ struct mtk_hnat {
 	bool macvlan_support;
 	spinlock_t		entry_lock;
 	spinlock_t		cah_lock;
+	spinlock_t		qdma_lock;
 	u32			ipv4_rule_gen;
 	struct mtk_hnat_eqos_stats {
 		atomic64_t bind_vip_up_q0;
@@ -1008,6 +1009,7 @@ void hnat_cache_ebl(int enable);
 void hnat_qos_shaper_ebl(u32 id, u32 enable);
 void set_gmac_ppe_fwd(int gmac_no, int enable);
 int entry_detail(u32 ppe_id, int index);
+int entry_mac_cmp(struct foe_entry *entry, const u8 *mac);
 int entry_delete_by_mac(u8 *mac);
 int entry_delete(u32 ppe_id, int index);
 int hnat_warm_init(void);

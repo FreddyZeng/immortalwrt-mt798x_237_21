@@ -10,6 +10,7 @@ esac
 
 . /lib/functions.sh
 . /lib/functions/eqos-wan.sh
+. /lib/functions/eqos-policy.sh
 . /lib/functions/eqos-tc.sh
 
 config_load eqos
@@ -39,7 +40,21 @@ if [ "$ACTION" = "ifupdate" ] && [ "$IFUPDATE_ROUTES" != 1 ]; then
 fi
 
 config_get interfaces config interface
-[ -n "$interfaces" ] || exit 0
+if [ -z "$interfaces" ]; then
+	case "$ACTION" in
+		ifup|ifupdate)
+			cur_wan_devs="$(eqos_wan_devs | sort)"
+			prev_wan_devs=""
+			[ -r "$EQOS_STATE/wan-devs" ] && prev_wan_devs="$(cat "$EQOS_STATE/wan-devs")"
+			if [ -n "$cur_wan_devs" ] && [ "$cur_wan_devs" != "$prev_wan_devs" ]; then
+				logger -p daemon.debug -t eqos-hotplug "single-WAN device change action=$ACTION interface=$INTERFACE device=$DEVICE"
+				/etc/init.d/eqos reload
+				exit $?
+			fi
+			;;
+	esac
+	exit 0
+fi
 
 for iface in $(echo "$interfaces" | tr ',' ' '); do
 	if [ "$INTERFACE" = "$iface" ] ||

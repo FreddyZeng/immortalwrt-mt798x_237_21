@@ -17,7 +17,9 @@
 #include <linux/netdevice.h>
 #include <linux/iopoll.h>
 #include <linux/inet.h>
+#include <linux/etherdevice.h>
 #include <linux/uaccess.h>
+#include <net/mtk_eqos.h>
 
 #include "hnat.h"
 #include "nf_hnat_mtk.h"
@@ -1773,6 +1775,7 @@ static ssize_t hnat_sched_show(struct file *file, char __user *user_buf,
 	if (!buf)
 		return -ENOMEM;
 
+	spin_lock(&h->qdma_lock);
 	if (hnat_priv->data->num_of_sch == 4)
 		qdma_tx_sch = readl(h->fe_base + QDMA_TX_4SCH_BASE(id));
 	else
@@ -1803,6 +1806,7 @@ static ssize_t hnat_sched_show(struct file *file, char __user *user_buf,
 		if (id == scheduler)
 			len += scnprintf(buf + len, buf_len - len, "%d  ", i);
 	}
+	spin_unlock(&h->qdma_lock);
 
 	len += scnprintf(buf + len, buf_len - len, "\n");
 	if (len > buf_len)
@@ -1851,6 +1855,7 @@ static ssize_t hnat_sched_write(struct file *file, const char __user *buf,
 	if (id & 0x1)
 		shift = 16;
 
+	spin_lock(&h->qdma_lock);
 	if (hnat_priv->data->num_of_sch == 4)
 		qdma_tx_sch = readl(h->fe_base + QDMA_TX_4SCH_BASE(id));
 	else
@@ -1862,6 +1867,7 @@ static ssize_t hnat_sched_write(struct file *file, const char __user *buf,
 		writel(qdma_tx_sch, h->fe_base + QDMA_TX_4SCH_BASE(id));
 	else
 		writel(qdma_tx_sch, h->fe_base + QDMA_TX_2SCH_BASE);
+	spin_unlock(&h->qdma_lock);
 
 	size = strlen(line);
 	*offset += size;
@@ -1899,6 +1905,7 @@ static ssize_t hnat_queue_show(struct file *file, char __user *user_buf,
 	if (!buf)
 		return -ENOMEM;
 
+	spin_lock(&h->qdma_lock);
 	cr_set_field(h->fe_base + QDMA_PAGE, QTX_CFG_PAGE, (id / NUM_OF_Q_PER_PAGE));
 	qtx_cfg = readl(h->fe_base + QTX_CFG(id % NUM_OF_Q_PER_PAGE));
 	qtx_sch = readl(h->fe_base + QTX_SCH(id % NUM_OF_Q_PER_PAGE));
@@ -1939,6 +1946,7 @@ static ssize_t hnat_queue_show(struct file *file, char __user *user_buf,
 			     MIB_ON_QTX_CFG, 0);
 		cr_set_field(hnat_priv->fe_base + QTX_MIB_IF, VQTX_MIB_EN, 0);
 	}
+	spin_unlock(&h->qdma_lock);
 
 	len += scnprintf(buf + len, buf_len - len,
 			 "      EN     RATE     WEIGHT\n");
@@ -1972,18 +1980,17 @@ static ssize_t hnat_queue_write(struct file *file, const char __user *buf,
 	size_t size;
 	u32 qtx_sch = 0;
 
-	cr_set_field(h->fe_base + QDMA_PAGE, QTX_CFG_PAGE, (id / NUM_OF_Q_PER_PAGE));
 	if (length >= sizeof(line))
 		return -EINVAL;
 
 	if (copy_from_user(line, buf, length))
 		return -EFAULT;
 
+	line[length] = '\0';
+
 	if (sscanf(line, "%d %d %d %d %d %d %d", &scheduler, &min_enable, &min_rate,
 		   &max_enable, &max_rate, &weight, &resv) != 7)
 		return -EFAULT;
-
-	line[length] = '\0';
 
 	while (max_rate > 127) {
 		max_rate /= 10;
@@ -2008,6 +2015,9 @@ static ssize_t hnat_queue_write(struct file *file, const char __user *buf,
 	qtx_sch |= (weight & 0xf) << 12;
 	qtx_sch |= (max_rate & 0x7f) << 4;
 	qtx_sch |= max_exp & 0xf;
+
+	spin_lock(&h->qdma_lock);
+	cr_set_field(h->fe_base + QDMA_PAGE, QTX_CFG_PAGE, (id / NUM_OF_Q_PER_PAGE));
 	writel(qtx_sch, h->fe_base + QTX_SCH(id % NUM_OF_Q_PER_PAGE));
 
 	resv &= 0xff;
@@ -2015,6 +2025,7 @@ static ssize_t hnat_queue_write(struct file *file, const char __user *buf,
 	qtx_sch &= 0xffff0000;
 	qtx_sch |= (resv << 8) | resv;
 	writel(qtx_sch, h->fe_base + QTX_CFG(id % NUM_OF_Q_PER_PAGE));
+	spin_unlock(&h->qdma_lock);
 
 	size = strlen(line);
 	*offset += size;
@@ -2170,16 +2181,22 @@ static ssize_t hnat_hook_toggle_write(struct file *file, const char __user *buff
 		hnat_enable_hook();
 
 		if (IS_PPPQ_MODE) {
+			spin_lock(&hnat_priv->qdma_lock);
+			cr_set_field(hnat_priv->fe_base + QDMA_PAGE, QTX_CFG_PAGE, 0);
 			for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
 				hnat_qos_shaper_ebl(id, 1);
+			spin_unlock(&hnat_priv->qdma_lock);
 		}
 	} else if (buf[0] == '0' && hook_toggle) {
 		pr_info("hnat hook is going to be disabled !\n");
 		hnat_disable_hook();
 
 		if (IS_PPPQ_MODE) {
+			spin_lock(&hnat_priv->qdma_lock);
+			cr_set_field(hnat_priv->fe_base + QDMA_PAGE, QTX_CFG_PAGE, 0);
 			for (id = 0; id < MAX_PPPQ_PORT_NUM; id++)
 				hnat_qos_shaper_ebl(id, 0);
+			spin_unlock(&hnat_priv->qdma_lock);
 		}
 	}
 
@@ -2230,6 +2247,8 @@ static void hnat_qos_disable(void)
 	struct mtk_hnat *h = hnat_priv;
 	u32 id, cfg;
 
+	spin_lock(&h->qdma_lock);
+	cr_set_field(h->fe_base + QDMA_PAGE, QTX_CFG_PAGE, 0);
 	for (id = 0; id < MAX_PPPQ_PORT_NUM; id++) {
 		hnat_qos_shaper_ebl(id, 0);
 		writel((4 << QTX_CFG_HW_RESV_CNT_OFFSET) |
@@ -2244,6 +2263,7 @@ static void hnat_qos_disable(void)
 		else
 			writel(cfg, h->fe_base + QDMA_TX_2SCH_BASE);
 	}
+	spin_unlock(&h->qdma_lock);
 }
 
 static void hnat_qos_pppq_enable(void)
@@ -2251,6 +2271,8 @@ static void hnat_qos_pppq_enable(void)
 	struct mtk_hnat *h = hnat_priv;
 	u32 id, cfg;
 
+	spin_lock(&h->qdma_lock);
+	cr_set_field(h->fe_base + QDMA_PAGE, QTX_CFG_PAGE, 0);
 	for (id = 0; id < MAX_PPPQ_PORT_NUM; id++) {
 		if (hook_toggle)
 			hnat_qos_shaper_ebl(id, 1);
@@ -2269,6 +2291,7 @@ static void hnat_qos_pppq_enable(void)
                 else
                         writel(cfg, h->fe_base + QDMA_TX_2SCH_BASE);
 	}
+	spin_unlock(&h->qdma_lock);
 }
 
 static ssize_t hnat_qos_toggle_write(struct file *file, const char __user *buffer,
@@ -2283,6 +2306,7 @@ static ssize_t hnat_qos_toggle_write(struct file *file, const char __user *buffe
 	if (buf[0] == '0') {
 		pr_info("HQoS is going to be disabled !\n");
 		qos_toggle = 0;
+		mtk_eqos_set_qos_active(false);
 		hnat_qos_disable();
 	} else if (buf[0] == '1') {
 		pr_info("HQoS mode is going to be enabled !\n");
@@ -2291,6 +2315,7 @@ static ssize_t hnat_qos_toggle_write(struct file *file, const char __user *buffe
 		pr_info("Per-port-per-queue mode is going to be enabled !\n");
 		pr_info("PPPQ use qid 0~5 (scheduler 0).\n");
 		qos_toggle = 2;
+		mtk_eqos_set_qos_active(false);
 		hnat_qos_pppq_enable();
 	}
 
@@ -2537,6 +2562,94 @@ static const struct file_operations hnat_invalidate_ipv4_fops = {
 	.llseek = no_llseek,
 };
 
+static ssize_t hnat_invalidate_mac_write(struct file *file,
+					 const char __user *buf, size_t count,
+					 loff_t *ppos)
+{
+	struct mtk_hnat *h = file->private_data;
+	u8 (*macs)[ETH_ALEN];
+	struct foe_entry *entry;
+	char *input, *cursor, *token;
+	unsigned int n = 0, ppe, index, i, evicted = 0;
+	ssize_t ret = -EINVAL;
+
+	if (!count || count > 2 * PAGE_SIZE || *ppos < 0)
+		return -EINVAL;
+	input = memdup_user_nul(buf, count);
+	if (IS_ERR(input))
+		return PTR_ERR(input);
+
+	cursor = strim(input);
+	if (*ppos > 0) {
+		if (cursor[0] == '\0') {
+			*ppos += count;
+			ret = count;
+		}
+		kfree(input);
+		return ret;
+	}
+
+	macs = kcalloc(128, sizeof(*macs), GFP_KERNEL);
+	if (!macs) {
+		kfree(input);
+		return -ENOMEM;
+	}
+
+	while ((token = strsep(&cursor, ", \t\n\r")) != NULL) {
+		if (!*token)
+			continue;
+		if (n == 128 || strlen(token) != 17 ||
+		    !mac_pton(token, macs[n]) ||
+		    !is_valid_ether_addr(macs[n]))
+			goto out;
+		n++;
+	}
+	if (!n)
+		goto out;
+
+	for (ppe = 0; ppe < CFG_PPE_NUM; ppe++) {
+		if (!h->foe_table_cpu[ppe])
+			continue;
+		for (index = 0; index < h->foe_etry_num; index++) {
+			spin_lock_bh(&h->entry_lock);
+			entry = h->foe_table_cpu[ppe] + index;
+			if (entry_hnat_is_bound(entry)) {
+				for (i = 0; i < n; i++) {
+					if (!entry_mac_cmp(entry, macs[i]))
+						continue;
+					hnat_invalidate_bound(entry);
+					evicted++;
+					break;
+				}
+			}
+			spin_unlock_bh(&h->entry_lock);
+
+			if (!(index & 255))
+				cond_resched();
+		}
+	}
+	if (evicted) {
+		spin_lock_bh(&h->entry_lock);
+		hnat_cache_ebl(1);
+		spin_unlock_bh(&h->entry_lock);
+	}
+	dev_dbg(h->dev, "MAC policy refresh: macs=%u invalidated=%u\n",
+		n, evicted);
+	*ppos += count;
+	ret = count;
+out:
+	kfree(macs);
+	kfree(input);
+	return ret;
+}
+
+static const struct file_operations hnat_invalidate_mac_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = hnat_invalidate_mac_write,
+	.llseek = no_llseek,
+};
+
 static int hnat_eqos_stats_show(struct seq_file *m, void *private)
 {
 	struct mtk_hnat *h = m->private;
@@ -2662,6 +2775,8 @@ int hnat_init_debugfs(struct mtk_hnat *h)
 
 	debugfs_create_file("invalidate_ipv4", 0200, root, h,
 			    &hnat_invalidate_ipv4_fops);
+	debugfs_create_file("invalidate_mac", 0200, root, h,
+			    &hnat_invalidate_mac_fops);
 	debugfs_create_file("eqos_stats", 0644, root, h,
 			    &hnat_eqos_stats_fops);
 	debugfs_create_file("all_entry", S_IRUGO, root, h, &hnat_debug_fops);

@@ -6,6 +6,8 @@ PROJ_ROOT="$(CDPATH= cd -- "$ROOT/.." && pwd)"
 
 HNAT_HOOK="$ROOT/target/linux/mediatek/files-5.4/drivers/net/ethernet/mediatek/mtk_hnat/hnat_nf_hook.c"
 BCM_FC="$ROOT/target/linux/generic/pending-5.4/682-add-bcm-fullconenat-support.patch"
+HNAT_PSKB="$ROOT/target/linux/mediatek/patches-5.4/1001-mtkhnat-ipv6-fix-pskb-expand-head-limitation.patch"
+HNAT_ENHANCE="$ROOT/target/linux/mediatek/patches-5.4/999-2903-mtkhnat-enhance.patch"
 CAKE_POLICY="$ROOT/target/linux/mediatek/patches-5.4/9999998-eqos-cake-priority-policy.patch"
 TURBOACC="$ROOT/package/mtk/applications/luci-app-turboacc-mtk/root/etc/init.d/turboacc"
 EQOS_INIT="$ROOT/package/mtk/applications/luci-app-eqos-mtk/root/etc/init.d/eqos"
@@ -68,9 +70,13 @@ contains 'entry->bfib1.udp != (tuple->dst.protonum == IPPROTO_UDP)' "$HNAT_HOOK"
 contains 'hnat_ipv4_tuple_matches(entry, &tuple)' "$HNAT_HOOK" "HNAT tproxy Tier-2 must match IPv4 tuple before evicting"
 contains 'spin_lock_bh(&hnat_priv->entry_lock);' "$HNAT_HOOK" "HNAT tproxy hook must lock entry_lock with _bh"
 
-# 4. Broadcom Fullcone NAT fixes
+# 4. Broadcom Fullcone NAT & HNAT kernel patch hardening
 contains 'u_int32_t newport, lo, hi, start;' "$BCM_FC" "Broadcom Fullcone port loop must use u_int32_t with wrap-around to prevent u16 wrap infinite loop"
 contains 'tuple.src.u3.ip != newsrc' "$BCM_FC" "Broadcom Fullcone must skip router-local outbound UDP"
+contains 'spin_lock_bh(&bcm_nat_lock);' "$BCM_FC" "Broadcom Fullcone bcm_nat_help must serialize bcm_nat_setup_expect with bcm_nat_lock"
+contains 'if (skb_headroom(skb) >= FOE_INFO_LEN)' "$HNAT_PSKB" "1001 pskb_expand_head patch must guard 16B HNAT headroom copy"
+contains 'IS_SPACE_AVAILABLE_HEAD(skb) &&' "$HNAT_ENHANCE" "999-2903 xtables HNAT hook must validate headroom before reading skb_hnat_reason"
+contains 'is_magic_tag_valid(skb) &&' "$HNAT_ENHANCE" "999-2903 xtables HNAT hook must validate magic_tag before reading skb_hnat_reason"
 
 # 5. CAKE resolves the network namespace through the attached qdisc.
 contains 'dev_net(qdisc_dev(sch))' "$CAKE_POLICY" "CAKE must derive the network namespace from the qdisc"
@@ -99,6 +105,7 @@ absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock
 contains "grep -oE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum" "$V2RAY_GEO_MK" "v2ray-geodata Makefile must validate 64-hex geoip sha256sum without Make \$ expansion"
 contains '| sha256sum -c -' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must verify checksums with sha256sum -c -"
 absent '$$(sha256sum' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must not rely on Make eval double-expanded \$\$(sha256sum)"
+absent 'PKG_LICENSE_FILES:=LICENSE' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must not reference nonexistent LICENSE file"
 
 # 9. Cross-repo checks against the feeds selected for this build.
 [ -f "$MOSDNS_INIT" ] || fail "packages feed missing; set PACKAGES_FEED"

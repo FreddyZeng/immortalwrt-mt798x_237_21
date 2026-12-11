@@ -14,9 +14,6 @@ flock -xn 9 || {
 }
 
 echo "1" > "$STATE"
-interval="$(uci -q get nlbwmon.@nlbwmon[0].refresh_interval)"
-[ -n "$interval" ] || interval="30s"
-[ "$interval" != "2s" ] || interval="30s"
 
 uci set nlbwmon.@nlbwmon[0].refresh_interval="2s"
 /etc/init.d/nlbwmon reload
@@ -25,8 +22,7 @@ while true; do
 	sleep 12
 	watchdog="$(cat "$STATE" 2>/dev/null || echo 0)"
 	if [ "$watchdog" = "0" ]; then
-		uci set nlbwmon.@nlbwmon[0].refresh_interval="$interval"
-		uci commit nlbwmon
+		uci revert nlbwmon
 		/etc/init.d/nlbwmon reload
 		rm -f "$STATE"
 		exit 0

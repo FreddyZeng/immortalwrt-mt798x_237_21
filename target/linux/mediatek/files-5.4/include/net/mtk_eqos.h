@@ -5,6 +5,11 @@
 #include <linux/types.h>
 #include <linux/rcupdate.h>
 
+#define MTK_EQOS_PROXY_VIP_MARK	0x4000U
+#define MTK_EQOS_IPV6_VIP_MARK	0x10000000U
+
+struct sk_buff;
+
 enum mtk_eqos_traffic {
 	MTK_EQOS_NORMAL = 0,
 	MTK_EQOS_LIMITED,
@@ -36,6 +41,9 @@ mtk_eqos_ipv4_classify(const struct mtk_eqos_policy *policy, __be32 addr);
 bool mtk_eqos_mac_is_vip(const u8 *mac);
 bool mtk_eqos_proxy_vip_enabled(void);
 bool mtk_eqos_trace_enabled(void);
+bool mtk_eqos_qos_is_active(void);
+void mtk_eqos_set_qos_active(bool active);
+u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id);
 void mtk_eqos_stat_inc(enum mtk_eqos_stat_id id);
 
 static inline enum mtk_eqos_traffic mtk_eqos_ipv4_class(__be32 addr)

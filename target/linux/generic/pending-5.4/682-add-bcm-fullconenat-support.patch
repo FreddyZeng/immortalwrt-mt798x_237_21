@@ -10,7 +10,7 @@
  
  struct masq_dev_work {
  	struct work_struct work;
-@@ -23,6 +26,159 @@ static DEFINE_MUTEX(masq_mutex);
+@@ -23,6 +26,161 @@ static DEFINE_MUTEX(masq_mutex);
  static unsigned int masq_refcnt __read_mostly;
  static atomic_t masq_worker_count __read_mostly;
  
@@ -91,7 +91,9 @@
 +	pr_debug("reply: ");
 +	nf_ct_dump_tuple(&ct->tuplehash[!dir].tuple);
 +
++	spin_lock_bh(&bcm_nat_lock);
 +	bcm_nat_setup_expect(ct, dir);
++	spin_unlock_bh(&bcm_nat_lock);
 +
 +	return NF_ACCEPT;
 +}
@@ -170,7 +172,7 @@
  unsigned int
  nf_nat_masquerade_ipv4(struct sk_buff *skb, unsigned int hooknum,
  		       const struct nf_nat_range2 *range,
-@@ -60,6 +216,101 @@ nf_nat_masquerade_ipv4(struct sk_buff *s
+@@ -60,6 +218,101 @@ nf_nat_masquerade_ipv4(struct sk_buff *s
  	if (nat)
  		nat->masq_index = out->ifindex;
  

@@ -16,7 +16,7 @@ return view.extend({
 		var m, s, o;
 
 		m = new form.Map('eqos', _('EQoS'),
-			_('Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited BE).'));
+			_('Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited CS1).'));
 
 		s = m.section(form.NamedSection, 'config', 'eqos');
 
@@ -35,7 +35,7 @@ return view.extend({
 		o.rmempty = false;
 
 		o = s.option(form.Flag, 'smarthqos', _('Smart hardware fair queue (WRR)'),
-			_('Automatically hash DHCP hosts into 29 hardware WRR slots (Q2-Q30 / Q34-Q62) for per-device fairness. Fully compatible with VIP, 109 Game UDP, and fixed rate limits.'));
+			_('Automatically hash DHCP hosts into 28 hardware WRR slots (Q2-Q29 / Q34-Q61) for per-device fairness. Fully compatible with VIP, 109 Game UDP, and fixed rate limits.'));
 		o.default = o.disabled;
 		o.rmempty = false;
 

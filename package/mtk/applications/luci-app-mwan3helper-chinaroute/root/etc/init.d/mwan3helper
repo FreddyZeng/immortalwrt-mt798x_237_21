@@ -5,72 +5,127 @@ START=60
 
 USE_PROCD=1
 
-start_service(){
-  /etc/mwan3helper/genipset.sh cn '/etc/mwan3helper/all_cn.txt'
-  /etc/mwan3helper/genipset.sh ct '/etc/mwan3helper/chinatelecom.txt'
-  /etc/mwan3helper/genipset.sh cnc '/etc/mwan3helper/unicom_cnc.txt'
-  /etc/mwan3helper/genipset.sh cmcc '/etc/mwan3helper/cmcc.txt'
-  /etc/mwan3helper/genipset.sh crtc '/etc/mwan3helper/crtc.txt'
-  /etc/mwan3helper/genipset.sh cernet '/etc/mwan3helper/cernet.txt'
-  /etc/mwan3helper/genipset.sh gwbn '/etc/mwan3helper/gwbn.txt'
-  /etc/mwan3helper/genipset.sh othernet '/etc/mwan3helper/othernet.txt'
-  en=$(uci get mwan3helper.config.enabled 2>/dev/null)
-  dns=$(uci get mwan3helper.config.dns 2>/dev/null)
-  dev=$(uci get mwan3helper.config.dev 2>/dev/null)
-  dnsen=$(uci get mwan3helper.config.dnsen 2>/dev/null)
-  mode=$(uci get mwan3helper.config.mode 2>/dev/null)
-  dnsserver=$(uci get mwan3helper.config.dnsserver 2>/dev/null)
-  if [ $en -eq 1 ];  then
-    mkdir -p /tmp/etc/dnsmasq-mwan3.d
-    ipset -N gfwlist hash:net 2>/dev/null
-    if [ $dnsen -eq 1 ];  then
-    awk '!/^$/&&!/^#/{printf("ipset=/.%s/'"gfwlist"'\n",$0)}' /etc/mwan3helper/gfw.txt > /tmp/etc/dnsmasq-mwan3.d/mwan3_gfwlist.conf
-    awk '!/^$/&&!/^#/{printf("server=/.%s/'"$dnsserver#53"'\n",$0)}' /etc/mwan3helper/gfw.txt >> /tmp/etc/dnsmasq-mwan3.d/mwan3_gfwlist.conf
-    cat > /tmp/dnsmasq.d/dnsmasq-mwan3.conf <<EOF
-conf-dir=/var/etc/dnsmasq-mwan3.d
-EOF
-    fi
-    /etc/init.d/dnsmasq restart
-    ip route del default table 200
-    ip route add default via $dns dev $dev table 200
-    ip rule del table 200 
-    ip rule add table 200 fwmark 200
-    
-    iptables -t mangle -D PREROUTING -i br-lan -j MARK --set-mark 200
-    iptables -t mangle -D PREROUTING -i br-lan -m set --match-set cn dst  -j MARK --set-mark 0
-    iptables -t mangle -D PREROUTING -s $dns   -j MARK --set-mark 0
-    iptables -t mangle -D PREROUTING -i br-lan  -m set --match-set gfwlist dst  -j MARK --set-mark 200
-    if [ $mode -eq 0 ];  then
-    iptables -t mangle -A PREROUTING -i br-lan -j MARK --set-mark 200
-    iptables -t mangle -A PREROUTING -i br-lan -m set --match-set cn dst  -j MARK --set-mark 0
-    fi
-    iptables -t mangle -A PREROUTING -i br-lan -m set --match-set gfwlist dst  -j MARK --set-mark 200
-    iptables -t mangle -A PREROUTING -s $dns   -j MARK --set-mark 0
-    sed -i '/\/etc\/init.d\/mwan3helper start/d' /etc/firewall.user
-    echo "/etc/init.d/mwan3helper start" >> /etc/firewall.user
-    ipset add gfwlist 91.108.4.0/22
-    ipset add gfwlist 91.108.8.0/22
-    ipset add gfwlist 91.108.56.0/22
-    ipset add gfwlist 95.161.64.0/20
-    ipset add gfwlist 149.154.160.0/22
-    ipset add gfwlist 149.154.164.0/22
-  fi
+MWAN3HELPER_MARK="0x20000000/0x20000000"
+MWAN3HELPER_CLEAR_MARK="0/0x20000000"
+MWAN3HELPER_TABLE="290"
+
+iptables() {
+	command iptables -w 10 "$@"
 }
 
-stop_service(){
-	rm -f /tmp/dnsmasq.d/dnsmasq-mwan3.conf
-    /etc/init.d/dnsmasq restart
-    dns=$(uci get mwan3helper.config.dns 2>/dev/null)
-    dev=$(uci get mwan3helper.config.dev 2>/dev/null)
-    ip route del default table 200
+cleanup_iptables_rules() {
+	local dns="$1"
 
-    ip rule del table 200 
-     iptables -t mangle -D PREROUTING -i br-lan -j MARK --set-mark 200
-    iptables -t mangle -D PREROUTING -i br-lan -m set --match-set cn dst  -j MARK --set-mark 0
-    iptables -t mangle -D PREROUTING -s $dns   -j MARK --set-mark 0
-    iptables -t mangle -D PREROUTING -i br-lan  -m set --match-set gfwlist dst  -j MARK --set-mark 200
-    sed -i '/\/etc\/init.d\/mwan3helper start/d' /etc/firewall.user
-    
+	while iptables -t mangle -D PREROUTING -i br-lan -j MARK --set-xmark "$MWAN3HELPER_MARK" 2>/dev/null; do :; done
+	while iptables -t mangle -D PREROUTING -i br-lan -m set --match-set cn dst -j MARK --set-xmark "$MWAN3HELPER_CLEAR_MARK" 2>/dev/null; do :; done
+	while iptables -t mangle -D PREROUTING -i br-lan -m set --match-set gfwlist dst -j MARK --set-xmark "$MWAN3HELPER_MARK" 2>/dev/null; do :; done
+	if [ -n "$dns" ]; then
+		while iptables -t mangle -D PREROUTING -s "$dns" -j MARK --set-xmark "$MWAN3HELPER_CLEAR_MARK" 2>/dev/null; do :; done
+	fi
+
+	# Clean up any legacy unmasked mark=200 rules from older revisions.
+	while iptables -t mangle -D PREROUTING -i br-lan -j MARK --set-mark 200 2>/dev/null; do :; done
+	while iptables -t mangle -D PREROUTING -i br-lan -m set --match-set cn dst -j MARK --set-mark 0 2>/dev/null; do :; done
+	while iptables -t mangle -D PREROUTING -i br-lan -m set --match-set gfwlist dst -j MARK --set-mark 200 2>/dev/null; do :; done
+	if [ -n "$dns" ]; then
+		while iptables -t mangle -D PREROUTING -s "$dns" -j MARK --set-mark 0 2>/dev/null; do :; done
+	fi
+}
+
+start_service() {
+	local en dns dev dnsen mode dnsserver
+	local mwan3_dir="${MWAN3HELPER_DIR:-/etc/mwan3helper}"
+	local dnsmasq_conf="${MWAN3HELPER_DNSMASQ_CONF:-/tmp/dnsmasq.d/dnsmasq-mwan3.conf}"
+	local dnsmasq_dir="${MWAN3HELPER_DNSMASQ_DIR:-/tmp/etc/dnsmasq-mwan3.d}"
+	local firewall_user="${MWAN3HELPER_FIREWALL_USER:-/etc/firewall.user}"
+	local dnsmasq_init="${MWAN3HELPER_DNSMASQ_INIT:-/etc/init.d/dnsmasq}"
+
+	en="$(uci -q get mwan3helper.config.enabled 2>/dev/null)"
+	[ "${en:-0}" = "1" ] || return 0
+
+	"$mwan3_dir/genipset.sh" cn "$mwan3_dir/all_cn.txt"
+	"$mwan3_dir/genipset.sh" ct "$mwan3_dir/chinatelecom.txt"
+	"$mwan3_dir/genipset.sh" cnc "$mwan3_dir/unicom_cnc.txt"
+	"$mwan3_dir/genipset.sh" cmcc "$mwan3_dir/cmcc.txt"
+	"$mwan3_dir/genipset.sh" crtc "$mwan3_dir/crtc.txt"
+	"$mwan3_dir/genipset.sh" cernet "$mwan3_dir/cernet.txt"
+	"$mwan3_dir/genipset.sh" gwbn "$mwan3_dir/gwbn.txt"
+	"$mwan3_dir/genipset.sh" othernet "$mwan3_dir/othernet.txt"
+
+	dns="$(uci -q get mwan3helper.config.dns 2>/dev/null)"
+	dev="$(uci -q get mwan3helper.config.dev 2>/dev/null)"
+	dnsen="$(uci -q get mwan3helper.config.dnsen 2>/dev/null)"
+	mode="$(uci -q get mwan3helper.config.mode 2>/dev/null)"
+	dnsserver="$(uci -q get mwan3helper.config.dnsserver 2>/dev/null)"
+
+	mkdir -p "$dnsmasq_dir" "$(dirname "$dnsmasq_conf")"
+	ipset -N gfwlist hash:net 2>/dev/null || true
+	if [ "${dnsen:-0}" = "1" ]; then
+		awk '!/^$/&&!/^#/{printf("ipset=/.%s/gfwlist\n",$0)}' "$mwan3_dir/gfw.txt" > "$dnsmasq_dir/mwan3_gfwlist.conf"
+		if [ -n "$dnsserver" ]; then
+			awk -v srv="${dnsserver}#53" '!/^$/&&!/^#/{printf("server=/.%s/%s\n",$0,srv)}' "$mwan3_dir/gfw.txt" >> "$dnsmasq_dir/mwan3_gfwlist.conf"
+		fi
+		cat > "$dnsmasq_conf" <<EOF
+conf-dir=/var/etc/dnsmasq-mwan3.d
+EOF
+		"$dnsmasq_init" restart
+	elif [ -f "$dnsmasq_conf" ]; then
+		rm -f "$dnsmasq_conf"
+		"$dnsmasq_init" restart
+	fi
+
+	ip route del default table "$MWAN3HELPER_TABLE" 2>/dev/null || true
+	if [ -n "$dns" ] && [ -n "$dev" ]; then
+		ip route add default via "$dns" dev "$dev" table "$MWAN3HELPER_TABLE"
+	fi
+	while ip rule del fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE" 2>/dev/null; do :; done
+	# Clean only the legacy fwmark 200 entry; never delete eqos-wan rules on table 200.
+	ip rule del fwmark 200 table 200 2>/dev/null || true
+	ip rule add fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE"
+
+	cleanup_iptables_rules "$dns"
+	if [ "${mode:-1}" = "0" ]; then
+		iptables -t mangle -A PREROUTING -i br-lan -j MARK --set-xmark "$MWAN3HELPER_MARK"
+		iptables -t mangle -A PREROUTING -i br-lan -m set --match-set cn dst -j MARK --set-xmark "$MWAN3HELPER_CLEAR_MARK"
+	fi
+	iptables -t mangle -A PREROUTING -i br-lan -m set --match-set gfwlist dst -j MARK --set-xmark "$MWAN3HELPER_MARK"
+	if [ -n "$dns" ]; then
+		iptables -t mangle -A PREROUTING -s "$dns" -j MARK --set-xmark "$MWAN3HELPER_CLEAR_MARK"
+	fi
+	if [ -f "$firewall_user" ]; then
+		sed -i '/\/etc\/init.d\/mwan3helper start/d' "$firewall_user"
+	fi
+	echo "/etc/init.d/mwan3helper start" >> "$firewall_user"
+	ipset add gfwlist 91.108.4.0/22 2>/dev/null || true
+	ipset add gfwlist 91.108.8.0/22 2>/dev/null || true
+	ipset add gfwlist 91.108.56.0/22 2>/dev/null || true
+	ipset add gfwlist 95.161.64.0/20 2>/dev/null || true
+	ipset add gfwlist 149.154.160.0/22 2>/dev/null || true
+	ipset add gfwlist 149.154.164.0/22 2>/dev/null || true
+}
+
+stop_service() {
+	local dns had_dns_conf=0
+	local dnsmasq_conf="${MWAN3HELPER_DNSMASQ_CONF:-/tmp/dnsmasq.d/dnsmasq-mwan3.conf}"
+	local firewall_user="${MWAN3HELPER_FIREWALL_USER:-/etc/firewall.user}"
+	local dnsmasq_init="${MWAN3HELPER_DNSMASQ_INIT:-/etc/init.d/dnsmasq}"
+
+	if [ -f "$dnsmasq_conf" ]; then
+		had_dns_conf=1
+		rm -f "$dnsmasq_conf"
+	fi
+	if [ "$had_dns_conf" = "1" ]; then
+		"$dnsmasq_init" restart
+	fi
+
+	dns="$(uci -q get mwan3helper.config.dns 2>/dev/null)"
+	ip route del default table "$MWAN3HELPER_TABLE" 2>/dev/null || true
+	while ip rule del fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE" 2>/dev/null; do :; done
+	ip rule del fwmark 200 table 200 2>/dev/null || true
+	cleanup_iptables_rules "$dns"
+	if [ -f "$firewall_user" ]; then
+		sed -i '/\/etc\/init.d\/mwan3helper start/d' "$firewall_user"
+	fi
 }
 
 reload_service() {

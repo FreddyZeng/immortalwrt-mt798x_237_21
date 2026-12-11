@@ -25,7 +25,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  
  #define CAKE_SET_WAYS (8)
  #define CAKE_MAX_TINS (8)
-@@ -1620,232 +1625,286 @@
+@@ -1620,232 +1625,302 @@
  	}
  }
  
@@ -205,6 +205,10 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +	}
 +
 +	if (proto == htons(ETH_P_IPV6)) {
++		if (skb->mark & MTK_EQOS_IPV6_VIP_MARK) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_V6_MAC);
++			return MTK_EQOS_VIP;
++		}
 +		if (skb_mac_header_was_set(skb) &&
 +		    skb_mac_offset(skb) + ETH_HLEN <= nhoff) {
 +			struct ethhdr _eth;
@@ -219,10 +223,11 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +			}
 +		}
 +#if IS_REACHABLE(CONFIG_NF_CONNTRACK) && defined(CONFIG_NF_CONNTRACK_MARK)
-+		if (mtk_eqos_proxy_vip_enabled()) {
++		{
 +			enum ip_conntrack_info ctinfo;
 +			struct nf_conn *ct;
 +			const struct nf_conntrack_tuple_hash *hash = NULL;
++			bool v6_vip = false;
 +			bool proxy_vip = false;
 +
 +			rcu_read_lock();
@@ -245,7 +250,10 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +			}
 +			if (ct && nf_ct_l3num(ct) == NFPROTO_IPV6) {
 +				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_HIT);
-+				if (ct->mark & 0x4000)
++				if (ct->mark & MTK_EQOS_IPV6_VIP_MARK)
++					v6_vip = true;
++				else if (mtk_eqos_proxy_vip_enabled() &&
++					 (ct->mark & MTK_EQOS_PROXY_VIP_MARK))
 +					proxy_vip = true;
 +			} else {
 +				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_MISS);
@@ -254,6 +262,10 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +				nf_ct_put(ct);
 +			rcu_read_unlock();
 +
++			if (v6_vip) {
++				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_V6_MAC);
++				return MTK_EQOS_VIP;
++			}
 +			if (proxy_vip) {
 +				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_PROXY);
 +				return MTK_EQOS_VIP;
@@ -522,12 +534,16 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 -		if (unlikely(tin >= q->tin_cnt))
 -			tin = 0;
 -	}
-+	if (q->tin_cnt > 1 && tin == q->tin_order[q->tin_cnt - 1])
++	if (q->tin_cnt >= 4 &&
++	    (tin == q->tin_order[q->tin_cnt - 1] ||
++	     tin == q->tin_order[q->tin_cnt - 2]))
++		tin = q->tin_order[q->tin_cnt - 3];
++	else if (q->tin_cnt > 1 && tin == q->tin_order[q->tin_cnt - 1])
 +		tin = q->tin_order[q->tin_cnt - 2];
  
  	return &q->tins[tin];
  }
-@@ -2531,19 +2590,22 @@
+@@ -2531,26 +2606,29 @@
  
  		if (i > 5) {
  			if (i == 7) {
@@ -555,7 +571,16 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  			}
  		}
  
-@@ -2646,19 +2708,22 @@
+ 		if (i == 7) {
+-			b->tin_quantum = 65535;
++			b->tin_quantum = 4096;
+ 		} else if (i == 6) {
+-			b->tin_quantum = 4096;
++			b->tin_quantum = 512;
+ 		} else if (i == 2) {
+ 			b->tin_quantum = 1024;
+ 		} else {
+@@ -2646,26 +2724,29 @@
  
  		if (i > 5) {
  			if (i == 7) {
@@ -583,3 +608,12 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  			}
  		}
  
+ 		if (i == 7) {
+-			b->tin_quantum = 65535;
++			b->tin_quantum = 4096;
+ 		} else if (i == 6) {
+-			b->tin_quantum = 4096;
++			b->tin_quantum = 512;
+ 		} else if (i == 2) {
+ 			b->tin_quantum = 1024;
+ 		} else {

@@ -5,15 +5,25 @@
 #include <linux/etherdevice.h>
 #include <linux/export.h>
 #include <linux/if_ether.h>
+#include <linux/if_pppox.h>
+#include <linux/if_vlan.h>
 #include <linux/inet.h>
+#include <linux/ip.h>
+#include <linux/ipv6.h>
 #include <linux/kernel.h>
 #include <linux/mm.h>
 #include <linux/moduleparam.h>
 #include <linux/percpu.h>
+#include <linux/ppp_defs.h>
 #include <linux/rcupdate.h>
+#include <linux/skbuff.h>
 #include <linux/slab.h>
 #include <linux/sort.h>
 #include <linux/string.h>
+#include <linux/udp.h>
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+#include <net/netfilter/nf_conntrack.h>
+#endif
 #include <net/mtk_eqos.h>
 
 #define EQOS_MAX_DEVICES	256
@@ -49,6 +59,9 @@ module_param(proxy_vip_en, bool, 0644);
 
 static bool trace_en;
 module_param(trace_en, bool, 0644);
+
+static bool qos_active;
+module_param(qos_active, bool, 0644);
 
 static const char * const eqos_stat_names[MTK_EQOS_STAT_MAX] = {
 	[MTK_EQOS_STAT_CAKE_VIP_V4]		= "cake_vip_v4",
@@ -142,6 +155,277 @@ bool mtk_eqos_trace_enabled(void)
 	return READ_ONCE(trace_en);
 }
 EXPORT_SYMBOL_GPL(mtk_eqos_trace_enabled);
+
+bool mtk_eqos_qos_is_active(void)
+{
+	return READ_ONCE(qos_active);
+}
+EXPORT_SYMBOL_GPL(mtk_eqos_qos_is_active);
+
+void mtk_eqos_set_qos_active(bool active)
+{
+	WRITE_ONCE(qos_active, active);
+}
+EXPORT_SYMBOL_GPL(mtk_eqos_set_qos_active);
+
+static bool mtk_eqos_ipv4_is_lan(__be32 addr)
+{
+	u32 ip = ntohl(addr);
+
+	if ((ip & 0xffff0000U) == 0xc0a80000U) /* 192.168.0.0/16 */
+		return true;
+	if ((ip & 0xff000000U) == 0x0a000000U) /* 10.0.0.0/8 */
+		return true;
+	if ((ip & 0xfff00000U) == 0xac100000U) /* 172.16.0.0/12 */
+		return true;
+	if ((ip & 0xffff0000U) == 0xa9fe0000U) /* 169.254.0.0/16 */
+		return true;
+	if ((ip & 0xf0000000U) == 0xe0000000U || ip == 0xffffffffU)
+		return true;
+	return false;
+}
+
+static bool mtk_eqos_ipv6_is_local(const struct in6_addr *addr)
+{
+	/* Link-local fe80::/10, ULA fc00::/7, or multicast ff00::/8 */
+	if (addr->s6_addr[0] == 0xfe && (addr->s6_addr[1] & 0xc0) == 0x80)
+		return true;
+	if ((addr->s6_addr[0] & 0xfe) == 0xfc)
+		return true;
+	if (addr->s6_addr[0] == 0xff)
+		return true;
+	return false;
+}
+
+static bool mtk_eqos_udp_is_bulk_port(const struct sk_buff *skb,
+				      const struct iphdr *iph, int nhoff)
+{
+	struct udphdr _uh;
+	const struct udphdr *uh;
+	u16 sport, dport;
+
+	if (iph->frag_off & htons(IP_OFFSET))
+		return false;
+	uh = skb_header_pointer(skb, nhoff + iph->ihl * 4, sizeof(_uh), &_uh);
+	if (!uh)
+		return false;
+	sport = ntohs(uh->source);
+	dport = ntohs(uh->dest);
+	return sport == 443 || dport == 443 || sport == 80 || dport == 80;
+}
+
+/* Select QDMA TX queue for unmarked CPU-TX packets (skb->mark & 0x3f == 0)
+ * when EQoS 4-scheduler layout is active on MT7986 (NETSYS_V2):
+ *   mac_id == 1 (GMAC2 / WAN upload):
+ *     Q0  = VIP / proxy VIP / IPv6 VIP (SP 80%)
+ *     Q1  = 109.x Game UDP (SP 10%)
+ *     Q2  = Normal WRR upload (NEVER Q32!)
+ *     Q31 = Rate-limited upload
+ *   mac_id == 0 (GMAC1 / LAN download):
+ *     Q62 = Pure local router<->LAN / non-IP (SP uncapped 10G)
+ *     Q32 = VIP / proxy VIP / IPv6 VIP (SP 80%)
+ *     Q33 = 109.x Game UDP (SP 10%)
+ *     Q34 = Normal WRR download (NEVER Q0!)
+ *     Q63 = Rate-limited download
+ */
+u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
+{
+	const struct mtk_eqos_policy *policy;
+	__be16 proto = skb->protocol;
+	int nhoff = skb_network_offset(skb);
+	unsigned int depth = VLAN_MAX_DEPTH;
+	u32 ct_mark = 0;
+	bool proxy_vip, v6_vip_mark;
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+	enum ip_conntrack_info ctinfo;
+	const struct nf_conn *ct = nf_ct_get(skb, &ctinfo);
+#endif
+
+#if IS_ENABLED(CONFIG_NF_CONNTRACK) && defined(CONFIG_NF_CONNTRACK_MARK)
+	if (ct)
+		ct_mark = ct->mark;
+#endif
+	proxy_vip = mtk_eqos_proxy_vip_enabled() &&
+		    (((skb->mark | ct_mark) & MTK_EQOS_PROXY_VIP_MARK) != 0);
+	v6_vip_mark = (((skb->mark | ct_mark) & MTK_EQOS_IPV6_VIP_MARK) != 0);
+
+	if (eth_type_vlan(proto)) {
+		if (skb_mac_header_was_set(skb))
+			nhoff = skb_mac_offset(skb) + ETH_HLEN;
+		if (nhoff < 0)
+			return mac_id ? (proxy_vip || v6_vip_mark ? 0 : 2) : 62;
+		while (eth_type_vlan(proto)) {
+			struct vlan_hdr vhdr, *vh;
+
+			vh = skb_header_pointer(skb, nhoff, sizeof(vhdr), &vhdr);
+			if (!vh || !--depth)
+				return mac_id ? (proxy_vip || v6_vip_mark ? 0 : 2) : 62;
+			proto = vh->h_vlan_encapsulated_proto;
+			nhoff += sizeof(vhdr);
+		}
+	}
+
+	if (proto == htons(ETH_P_PPP_SES) && nhoff >= 0) {
+		struct {
+			struct pppoe_hdr hdr;
+			__be16 proto;
+		} __packed pppoe, *ph;
+
+		if (skb_mac_header_was_set(skb) && nhoff <= skb_mac_offset(skb))
+			nhoff = skb_mac_offset(skb) + ETH_HLEN;
+		ph = skb_header_pointer(skb, nhoff, sizeof(pppoe), &pppoe);
+		if (ph && ph->hdr.ver == 1 && ph->hdr.type == 1 &&
+		    ph->hdr.code == 0) {
+			if (ph->proto == htons(PPP_IP)) {
+				proto = htons(ETH_P_IP);
+				nhoff += sizeof(pppoe);
+			} else if (ph->proto == htons(PPP_IPV6)) {
+				proto = htons(ETH_P_IPV6);
+				nhoff += sizeof(pppoe);
+			}
+		}
+	}
+
+	/* WAN upload (GMAC2, mac_id != 0) */
+	if (mac_id) {
+		if (proxy_vip || v6_vip_mark)
+			return 0;
+
+		if (proto == htons(ETH_P_IP) && nhoff >= 0) {
+			struct iphdr _iph;
+			const struct iphdr *iph;
+			enum mtk_eqos_traffic traffic;
+
+			iph = skb_header_pointer(skb, nhoff, sizeof(_iph), &_iph);
+			if (iph && iph->version == 4 && iph->ihl >= 5) {
+				rcu_read_lock();
+				policy = mtk_eqos_ipv4_policy();
+				traffic = mtk_eqos_ipv4_classify(policy, iph->saddr);
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+				if (ct && nf_ct_l3num(ct) == NFPROTO_IPV4) {
+					const struct nf_conntrack_tuple *orig =
+						nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+					const struct nf_conntrack_tuple *reply =
+						nf_ct_tuple(ct, IP_CT_DIR_REPLY);
+
+					traffic = max(traffic,
+						      mtk_eqos_ipv4_classify(policy,
+									     orig->src.u3.ip));
+					traffic = max(traffic,
+						      mtk_eqos_ipv4_classify(policy,
+									     reply->src.u3.ip));
+				}
+#endif
+				rcu_read_unlock();
+
+				if (traffic == MTK_EQOS_VIP)
+					return 0;
+				if (traffic == MTK_EQOS_GAME &&
+				    iph->protocol == IPPROTO_UDP &&
+				    !mtk_eqos_udp_is_bulk_port(skb, iph, nhoff))
+					return 1;
+				if (traffic == MTK_EQOS_LIMITED)
+					return 31;
+			}
+		}
+		return 2;
+	}
+
+	/* Wired LAN egress (GMAC1, mac_id == 0) */
+	if (proto != htons(ETH_P_IP) && proto != htons(ETH_P_IPV6))
+		return 62;
+
+	if (nhoff < 0)
+		return 62;
+
+	if (proto == htons(ETH_P_IP)) {
+		struct iphdr _iph;
+		const struct iphdr *iph;
+		enum mtk_eqos_traffic traffic;
+		bool is_local;
+
+		iph = skb_header_pointer(skb, nhoff, sizeof(_iph), &_iph);
+		if (!iph || iph->version != 4 || iph->ihl < 5)
+			return 62;
+
+		is_local = !proxy_vip && !v6_vip_mark &&
+			   mtk_eqos_ipv4_is_lan(iph->saddr) &&
+			   mtk_eqos_ipv4_is_lan(iph->daddr);
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+		if (is_local && ct && nf_ct_l3num(ct) == NFPROTO_IPV4) {
+			const struct nf_conntrack_tuple *orig =
+				nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+			const struct nf_conntrack_tuple *reply =
+				nf_ct_tuple(ct, IP_CT_DIR_REPLY);
+
+			if (!mtk_eqos_ipv4_is_lan(orig->src.u3.ip) ||
+			    !mtk_eqos_ipv4_is_lan(orig->dst.u3.ip) ||
+			    !mtk_eqos_ipv4_is_lan(reply->src.u3.ip) ||
+			    !mtk_eqos_ipv4_is_lan(reply->dst.u3.ip))
+				is_local = false;
+		}
+#endif
+		if (is_local)
+			return 62;
+
+		rcu_read_lock();
+		policy = mtk_eqos_ipv4_policy();
+		traffic = mtk_eqos_ipv4_classify(policy, iph->daddr);
+		rcu_read_unlock();
+
+		if (traffic == MTK_EQOS_LIMITED)
+			return 63;
+		if (traffic == MTK_EQOS_VIP || v6_vip_mark || proxy_vip)
+			return 32;
+		if (traffic == MTK_EQOS_GAME &&
+		    iph->protocol == IPPROTO_UDP &&
+		    !mtk_eqos_udp_is_bulk_port(skb, iph, nhoff))
+			return 33;
+		return 34;
+	}
+
+	/* IPv6 wired LAN egress */
+	{
+		struct ipv6hdr _ip6h;
+		const struct ipv6hdr *ip6h;
+		u8 _dmac[ETH_ALEN];
+		const u8 *dmac;
+		bool is_local;
+
+		ip6h = skb_header_pointer(skb, nhoff, sizeof(_ip6h), &_ip6h);
+		if (!ip6h)
+			return 62;
+
+		is_local = !proxy_vip && !v6_vip_mark &&
+			   mtk_eqos_ipv6_is_local(&ip6h->saddr) &&
+			   mtk_eqos_ipv6_is_local(&ip6h->daddr);
+#if IS_ENABLED(CONFIG_NF_CONNTRACK)
+		if (is_local && ct && nf_ct_l3num(ct) == NFPROTO_IPV6) {
+			const struct nf_conntrack_tuple *orig =
+				nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
+			const struct nf_conntrack_tuple *reply =
+				nf_ct_tuple(ct, IP_CT_DIR_REPLY);
+
+			if (!mtk_eqos_ipv6_is_local(&orig->src.u3.in6) ||
+			    !mtk_eqos_ipv6_is_local(&orig->dst.u3.in6) ||
+			    !mtk_eqos_ipv6_is_local(&reply->src.u3.in6) ||
+			    !mtk_eqos_ipv6_is_local(&reply->dst.u3.in6))
+				is_local = false;
+		}
+#endif
+		if (is_local)
+			return 62;
+
+		/* At mtk_tx_map(), skb->data[0..5] is always DMAC even after
+		 * MediaTek DSA mtk_tag_xmit() pushes the 4-byte special tag.
+		 */
+		dmac = skb_header_pointer(skb, 0, ETH_ALEN, _dmac);
+		if (v6_vip_mark || proxy_vip || (dmac && mtk_eqos_mac_is_vip(dmac)))
+			return 32;
+		return 34;
+	}
+}
+EXPORT_SYMBOL_GPL(mtk_eqos_select_cpu_tx_qid);
 
 void mtk_eqos_stat_inc(enum mtk_eqos_stat_id id)
 {

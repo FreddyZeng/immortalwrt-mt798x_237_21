@@ -20,6 +20,8 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/rtnetlink.h>
+#include <linux/etherdevice.h>
+#include <asm/unaligned.h>
 #include <net/netlink.h>
 
 #include "nf_hnat_mtk.h"
@@ -167,23 +169,25 @@ void set_gmac_ppe_fwd(int id, int enable)
 			     BITS_GDM_ALL_FRC_P_CPU_PDMA);
 }
 
-static int entry_mac_cmp(struct foe_entry *entry, u8 *mac)
+int entry_mac_cmp(struct foe_entry *entry, const u8 *mac)
 {
+	u8 dmac[ETH_ALEN], smac[ETH_ALEN];
 	int ret = 0;
 
-	if(IS_IPV4_GRP(entry)) {
-		if(((swab32(entry->ipv4_hnapt.dmac_hi) == *(u32 *)mac) &&
-			(swab16(entry->ipv4_hnapt.dmac_lo) == *(u16 *)&mac[4])) ||
-			((swab32(entry->ipv4_hnapt.smac_hi) == *(u32 *)mac) &&
-			(swab16(entry->ipv4_hnapt.smac_lo) == *(u16 *)&mac[4])))
-			ret = 1;
+	if (IS_IPV4_GRP(entry)) {
+		put_unaligned_be32(entry->ipv4_hnapt.dmac_hi, dmac);
+		put_unaligned_be16(entry->ipv4_hnapt.dmac_lo, &dmac[4]);
+		put_unaligned_be32(entry->ipv4_hnapt.smac_hi, smac);
+		put_unaligned_be16(entry->ipv4_hnapt.smac_lo, &smac[4]);
 	} else {
-		if(((swab32(entry->ipv6_5t_route.dmac_hi) == *(u32 *)mac) &&
-			(swab16(entry->ipv6_5t_route.dmac_lo) == *(u16 *)&mac[4])) ||
-			((swab32(entry->ipv6_5t_route.smac_hi) == *(u32 *)mac) &&
-			(swab16(entry->ipv6_5t_route.smac_lo) == *(u16 *)&mac[4])))
-			ret = 1;
+		put_unaligned_be32(entry->ipv6_5t_route.dmac_hi, dmac);
+		put_unaligned_be16(entry->ipv6_5t_route.dmac_lo, &dmac[4]);
+		put_unaligned_be32(entry->ipv6_5t_route.smac_hi, smac);
+		put_unaligned_be16(entry->ipv6_5t_route.smac_lo, &smac[4]);
 	}
+
+	if (ether_addr_equal(dmac, mac) || ether_addr_equal(smac, mac))
+		ret = 1;
 
 	if (ret && debug_level >= 2)
 		pr_info("mac=%pM\n", mac);
@@ -194,23 +198,35 @@ static int entry_mac_cmp(struct foe_entry *entry, u8 *mac)
 int entry_delete_by_mac(u8 *mac)
 {
 	struct foe_entry *entry = NULL;
-	int index, i, ret = 0;
+	u32 index, i;
+	int ret = 0;
+
+	if (!mac || !hnat_priv)
+		return 0;
 
 	for (i = 0; i < CFG_PPE_NUM; i++) {
-		entry = hnat_priv->foe_table_cpu[i];
-		for (index = 0; index < DEF_ETRY_NUM; entry++, index++) {
-			if(entry->bfib1.state == BIND && entry_mac_cmp(entry, mac)) {
-				memset(entry, 0, sizeof(*entry));
-				hnat_cache_ebl(1);
+		if (!hnat_priv->foe_table_cpu[i])
+			continue;
+		for (index = 0; index < hnat_priv->foe_etry_num; index++) {
+			spin_lock_bh(&hnat_priv->entry_lock);
+			entry = hnat_priv->foe_table_cpu[i] + index;
+			if (entry_hnat_is_bound(entry) && entry_mac_cmp(entry, mac)) {
+				hnat_invalidate_bound(entry);
 				if (debug_level >= 2)
-					pr_info("delete entry idx = %d\n", index);
+					pr_info("delete entry ppe=%u idx=%u\n", i, index);
 				ret++;
 			}
+			spin_unlock_bh(&hnat_priv->entry_lock);
 		}
 	}
 
-	if(!ret && debug_level >= 2)
+	if (ret) {
+		spin_lock_bh(&hnat_priv->entry_lock);
+		hnat_cache_ebl(1);
+		spin_unlock_bh(&hnat_priv->entry_lock);
+	} else if (debug_level >= 2) {
 		pr_info("entry not found\n");
+	}
 
 	return ret;
 }
@@ -688,6 +704,7 @@ static int hnat_probe(struct platform_device *pdev)
 
 	spin_lock_init(&hnat_priv->entry_lock);
 	spin_lock_init(&hnat_priv->cah_lock);
+	spin_lock_init(&hnat_priv->qdma_lock);
 	hnat_priv->foe_etry_num = DEF_ETRY_NUM;
 
 	match = of_match_device(of_hnat_match, &pdev->dev);

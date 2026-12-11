@@ -20,6 +20,7 @@
 #include <linux/pinctrl/devinfo.h>
 #include <linux/phylink.h>
 #include <net/dsa.h>
+#include <net/mtk_eqos.h>
 #include <linux/of_platform.h>
 #include <linux/of_gpio.h>
 #include <linux/of_irq.h>
@@ -1031,11 +1032,15 @@ static int mtk_tx_map(struct sk_buff *skb, struct net_device *dev,
 
 	nr_frags = skb_shinfo(skb)->nr_frags;
 
-        qid = skb->mark & (MTK_QDMA_TX_MASK);
+	qid = skb->mark & (MTK_QDMA_TX_MASK);
 
 #if defined(CONFIG_MEDIATEK_NETSYS_V2)
-	if(!qid && mac->id)
-		qid = MTK_QDMA_GMAC2_QID;
+	if (!qid) {
+		if (mtk_eqos_qos_is_active())
+			qid = mtk_eqos_select_cpu_tx_qid(skb, mac->id);
+		else if (mac->id)
+			qid = MTK_QDMA_GMAC2_QID;
+	}
 #endif
 
 	if (MTK_HAS_CAPS(eth->soc->caps, MTK_NETSYS_V2)) {

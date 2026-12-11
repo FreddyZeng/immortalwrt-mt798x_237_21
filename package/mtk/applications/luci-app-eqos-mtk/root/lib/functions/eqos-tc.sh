@@ -316,10 +316,47 @@ eqos_tc_is_lan_hotplug() {
 	return 1
 }
 
+eqos_tc_dev_subnets6() {
+	local dev="$1"
+	ip -6 route show dev "$dev" proto kernel 2>/dev/null | awk '
+		$1 ~ /^[0-9a-fA-F:]+\/[0-9]+$/ {
+			split($1, p, "/")
+			plen = p[2] + 0
+			low = tolower(p[1])
+			if (plen >= 1 && plen <= 128 && low !~ /^fe[89ab]/ && low !~ /^f[cd]/ && low !~ /^ff/ && !seen[$1]++)
+				print $1
+		}
+	'
+}
+
+eqos_tc_lan_subnets6() {
+	local dev="$1" excluded_devs="" cand_devs="" item kind val d
+	excluded_devs="$(eqos_tc_wan_excluded_devs)"
+	cand_devs="$(
+		{
+			eqos_tc_valid_dev_name "$dev" && printf '%s\n' "$dev"
+			for item in $(eqos_tc_fw_zone_items lan); do
+				kind="${item%%:*}"
+				val="${item#*:}"
+				if [ "$kind" = "dev" ]; then
+					eqos_tc_valid_dev_name "$val" && printf '%s\n' "$val"
+				elif [ "$kind" = "net" ]; then
+					eqos_tc_iface_devs "$val"
+				fi
+			done
+		} | awk 'NF && !seen[$0]++'
+	)"
+	for d in $cand_devs; do
+		eqos_tc_valid_dev_name "$d" || continue
+		eqos_tc_is_excluded_dev "$d" "$excluded_devs" && continue
+		eqos_tc_dev_subnets6 "$d"
+	done | awk 'NF && !seen[$0]++'
+}
+
 eqos_tc_clients_has_limited() {
 	local clients_file="${1:-$EQOS_STATE/clients}"
 	[ -r "$clients_file" ] || return 1
-	awk '$1 != "-" && $4 == "limited" && ($2 + 0 > 0 || $3 + 0 > 0) { found = 1; exit } END { exit !found }' "$clients_file"
+	awk '($1 != "-" || $5 != "-") && $4 == "limited" && ($2 + 0 > 0 || $3 + 0 > 0) { found = 1; exit } END { exit !found }' "$clients_file"
 }
 
 eqos_tc_is_owned_root() {
@@ -410,10 +447,11 @@ eqos_tc_stop() {
 eqos_tc_apply() {
 	local clients="${1:-/dev/null}" lan_tc_enabled="${2:-1}"
 	local entries="$EQOS_STATE/tc-entries" batch="$EQOS_STATE/tc-batch"
-	local lan_dev mtu subnets cidr bypass
+	local neigh_file="$EQOS_STATE/tc-neigh" leasefile
+	local lan_dev mtu subnets subnets6 cidr bypass
 	local quantum root_quantum htb_mtu burst
 	local has_dl=0 has_ul=0 dl_count=0 ul_count=0
-	local idx cid ip dl up
+	local idx cid ip dl up mac
 
 	# Always tear down previous eqos TC state first for idempotent reloads.
 	eqos_tc_stop
@@ -425,9 +463,18 @@ eqos_tc_apply() {
 
 	mkdir -p "$EQOS_STATE" || return 1
 
+	leasefile=""
+	if command -v uci >/dev/null 2>&1; then
+		leasefile="$(uci -q get 'dhcp.@dnsmasq[0].leasefile' 2>/dev/null || true)"
+	fi
+	[ -n "$leasefile" ] || leasefile=/tmp/dhcp.leases
+	[ -r "$leasefile" ] || leasefile=/dev/null
+	ip neigh show 2>/dev/null > "$neigh_file" || : > "$neigh_file"
+
 	# Parse space-separated clients file written by init.d/eqos:
 	#   ip download upload kind mac binding
-	# Deduplicate by IPv4 (last row wins), skip non-IPv4 and non-limited rows.
+	# Deduplicate by IPv4 (or MAC for MAC-only rows; last row wins), skip non-limited rows,
+	# and resolve missing MACs from ARP/neigh/DHCP so IPv6 flows are shaped per-device too.
 	awk '
 		function valid_ipv4(ip, p, n, i) {
 			n = split(ip, p, ".")
@@ -437,25 +484,69 @@ eqos_tc_apply() {
 			}
 			return 1
 		}
+		function valid_unicast_mac(m, c) {
+			m = tolower(m)
+			if (length(m) != 17) return 0
+			if (m !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) return 0
+			if (m == "00:00:00:00:00:00") return 0
+			c = substr(m, 2, 1)
+			if (c ~ /[13579bdf]/) return 0
+			return 1
+		}
+		FILENAME == ARGV[1] {
+			if (FNR == 1) next
+			if ($3 == "0x0") next
+			m = tolower($4)
+			if (valid_unicast_mac(m) && !ip2mac[$1]) ip2mac[$1] = m
+			next
+		}
+		FILENAME == ARGV[2] {
+			state = $NF
+			if (state == "FAILED" || state == "INCOMPLETE") next
+			m = ""
+			for (i = 2; i < NF; i++) {
+				if ($i == "lladdr") { m = tolower($(i + 1)); break }
+			}
+			if (valid_unicast_mac(m) && !ip2mac[$1]) ip2mac[$1] = m
+			next
+		}
+		FILENAME == ARGV[3] {
+			m = tolower($2)
+			if (valid_unicast_mac(m) && !ip2mac[$3]) ip2mac[$3] = m
+			next
+		}
 		{
-			ip = $1; dl = $2; up = $3; kind = $4
-			if (ip == "-" || !valid_ipv4(ip)) next
+			ip = $1; dl = $2; up = $3; kind = $4; mac = tolower($5)
+			if (!valid_unicast_mac(mac)) mac = "-"
+			if (ip != "-" && valid_ipv4(ip)) {
+				if (mac == "-" && ip2mac[ip] != "") mac = ip2mac[ip]
+				key = "ip:" ip
+			} else if (mac != "-") {
+				ip = "-"
+				key = "mac:" mac
+			} else {
+				next
+			}
 			if (dl !~ /^[0-9]+$/) dl = 0
 			if (up !~ /^[0-9]+$/) up = 0
-			rows[ip] = (kind == "limited") ? (ip " " (dl + 0) " " (up + 0)) : ""
-			order[ip] = NR
+			rows[key] = (kind == "limited") ? (ip " " (dl + 0) " " (up + 0) " " mac) : ""
+			order[key] = NR
 		}
 		END {
-			for (ip in rows) {
-				if (rows[ip] != "") print order[ip], rows[ip]
+			for (k in rows) {
+				if (rows[k] != "") print order[k], rows[k]
 			}
 		}
-	' "$clients" | sort -n | cut -d' ' -f2- > "$entries" || {
-		rm -f "$entries"
+	' "$([ -r "${EQOS_ARP_FILE:-/proc/net/arp}" ] && echo "${EQOS_ARP_FILE:-/proc/net/arp}" || echo /dev/null)" \
+	  "$neigh_file" \
+	  "$leasefile" \
+	  "$clients" | sort -n | cut -d' ' -f2- > "$entries" || {
+		rm -f "$entries" "$neigh_file"
 		return 1
 	}
+	rm -f "$neigh_file"
 
-	while read -r ip dl up; do
+	while read -r ip dl up mac; do
 		[ -n "$ip" ] || continue
 		if [ "$dl" -gt 0 ]; then
 			has_dl=1
@@ -492,6 +583,7 @@ eqos_tc_apply() {
 		return 1
 	}
 	subnets="$(eqos_tc_lan_subnets "$lan_dev")"
+	subnets6="$(eqos_tc_lan_subnets6 "$lan_dev")"
 	mtu="$(eqos_tc_dev_mtu "$lan_dev" 2>/dev/null || true)"
 	quantum=1514
 	htb_mtu=""
@@ -532,8 +624,14 @@ eqos_tc_apply() {
 			for bypass in 224.0.0.0/4 255.255.255.255/32 169.254.0.0/16; do
 				printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip dst %s flowid 1:1\n' "$lan_dev" "$bypass"
 			done
+			for bypass in fe80::/10 fc00::/7 $subnets6; do
+				printf 'filter add dev %s parent 1: protocol ipv6 prio 1 u32 match ip6 src %s flowid 1:1\n' "$lan_dev" "$bypass"
+			done
+			for bypass in ff00::/8 fe80::/10; do
+				printf 'filter add dev %s parent 1: protocol ipv6 prio 1 u32 match ip6 dst %s flowid 1:1\n' "$lan_dev" "$bypass"
+			done
 			idx=16
-			while read -r ip dl up; do
+			while read -r ip dl up mac; do
 				[ -n "$ip" ] && [ "$dl" -gt 0 ] || continue
 				cid="$(printf '%x' "$idx")"
 				idx=$((idx + 1))
@@ -544,7 +642,12 @@ eqos_tc_apply() {
 					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$quantum"
 				fi
 				printf 'qdisc add dev %s parent 1:%s handle %s: fq_codel\n' "$lan_dev" "$cid" "$cid"
-				printf 'filter add dev %s parent 1: protocol ip prio 2 u32 match ip dst %s/32 flowid 1:%s\n' "$lan_dev" "$ip" "$cid"
+				if [ "$ip" != "-" ]; then
+					printf 'filter add dev %s parent 1: protocol ip prio 2 u32 match ip dst %s/32 flowid 1:%s\n' "$lan_dev" "$ip" "$cid"
+				fi
+				if [ -n "$mac" ] && [ "$mac" != "-" ]; then
+					printf 'filter add dev %s parent 1: protocol ipv6 prio 2 u32 match ether dst %s flowid 1:%s\n' "$lan_dev" "$mac" "$cid"
+				fi
 			done < "$entries"
 		} > "$batch" || {
 			eqos_tc_stop
@@ -595,7 +698,7 @@ eqos_tc_apply() {
 			fi
 			printf 'qdisc add dev %s parent 1:1 handle 2: fq_codel\n' "$EQOS_IFB_DEV"
 			idx=16
-			while read -r ip dl up; do
+			while read -r ip dl up mac; do
 				[ -n "$ip" ] && [ "$up" -gt 0 ] || continue
 				cid="$(printf '%x' "$idx")"
 				idx=$((idx + 1))
@@ -606,7 +709,12 @@ eqos_tc_apply() {
 					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$quantum"
 				fi
 				printf 'qdisc add dev %s parent 1:%s handle %s: fq_codel\n' "$EQOS_IFB_DEV" "$cid" "$cid"
-				printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip src %s/32 flowid 1:%s\n' "$EQOS_IFB_DEV" "$ip" "$cid"
+				if [ "$ip" != "-" ]; then
+					printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip src %s/32 flowid 1:%s\n' "$EQOS_IFB_DEV" "$ip" "$cid"
+				fi
+				if [ -n "$mac" ] && [ "$mac" != "-" ]; then
+					printf 'filter add dev %s parent 1: protocol ipv6 prio 1 u32 match ether src %s flowid 1:%s\n' "$EQOS_IFB_DEV" "$mac" "$cid"
+				fi
 			done < "$entries"
 		} > "$batch" || {
 			eqos_tc_stop
@@ -638,9 +746,17 @@ eqos_tc_apply() {
 			for bypass in 224.0.0.0/4 255.255.255.255/32 169.254.0.0/16; do
 				printf 'filter add dev %s parent ffff: protocol ip prio 1 u32 match ip dst %s action ok\n' "$lan_dev" "$bypass"
 			done
-			while read -r ip dl up; do
+			for bypass in fe80::/10 fc00::/7 ff00::/8 $subnets6; do
+				printf 'filter add dev %s parent ffff: protocol ipv6 prio 1 u32 match ip6 dst %s action ok\n' "$lan_dev" "$bypass"
+			done
+			while read -r ip dl up mac; do
 				[ -n "$ip" ] && [ "$up" -gt 0 ] || continue
-				printf 'filter add dev %s parent ffff: protocol ip prio 2 u32 match ip src %s/32 action mirred egress redirect dev %s\n' "$lan_dev" "$ip" "$EQOS_IFB_DEV"
+				if [ "$ip" != "-" ]; then
+					printf 'filter add dev %s parent ffff: protocol ip prio 2 u32 match ip src %s/32 action mirred egress redirect dev %s\n' "$lan_dev" "$ip" "$EQOS_IFB_DEV"
+				fi
+				if [ -n "$mac" ] && [ "$mac" != "-" ]; then
+					printf 'filter add dev %s parent ffff: protocol ipv6 prio 2 u32 match ether src %s action mirred egress redirect dev %s\n' "$lan_dev" "$mac" "$EQOS_IFB_DEV"
+				fi
 			done < "$entries"
 		} > "$batch" || {
 			eqos_tc_stop

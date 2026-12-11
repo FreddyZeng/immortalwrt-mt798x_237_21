@@ -5,6 +5,11 @@ uci -q batch <<-EOF >/dev/null
 	add ucitrack eqos
 	set ucitrack.@eqos[-1].init=eqos
 	commit ucitrack
+	set firewall.eqos=include
+	set firewall.eqos.type='script'
+	set firewall.eqos.path='/usr/share/eqos/firewall.include'
+	set firewall.eqos.reload='1'
+	commit firewall
 EOF
 
 rm -f /tmp/luci-indexcache

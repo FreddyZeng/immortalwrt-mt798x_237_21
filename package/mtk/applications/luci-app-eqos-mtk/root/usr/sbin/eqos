@@ -11,36 +11,41 @@
 #   Q1  (DSCP=1 ) : 游戏上传 SP EF  — 109.x 子网 UDP（上限 10%，保底 ≥ 5M，不超总带宽）
 #   Q33 (DSCP=33) : 游戏下载 SP EF  — 109.x 子网 UDP（上限 10%，保底 ≥ 5M，不超总带宽）
 #
-# WRR 普通槽（per-user 隔离，AF41）：
-#   Q2-Q30  (DSCP=2-30 ) : 上传 WRR sch2 — 29 个用户 hash 槽
-#   Q34-Q62 (DSCP=34-62) : 下载 WRR sch3 — 29 个用户 hash 槽
+# WRR 普通槽（per-user 隔离，BE）：
+#   Q2-Q29  (DSCP=2-29 ) : 上传 WRR sch2 — 28 个用户 hash 槽（Q30 保留在 sch2）
+#   Q34-Q61 (DSCP=34-61) : 下载 WRR sch3 — 28 个用户 hash 槽
 #
-# 限速队列（所有限速设备共享，BE）：
-#   Q31 (DSCP=31) : 限速上传 WRR BE sch2
-#   Q63 (DSCP=63) : 限速下载 WRR BE sch3
+# 本地未限速队列（路由器<->LAN Samba/SSH/LuCI/ARP，SP 不限速）：
+#   Q62                  : 本地 LAN SP sch1（max_en=0 不限速）
+#
+# 限速队列（所有限速设备共享，CS1 Bulk）：
+#   Q31 (DSCP=31) : 限速上传 WRR CS1 sch2
+#   Q63 (DSCP=63) : 限速下载 WRR CS1 sch3
 #
 # ═══════════════════════════════════════════════════════════════
-#  IPv6 队列分配规则（按 MAC 识别，仅操作低 6 bit 掩码 0x3f）
+#  IPv6 队列分配规则（按 MAC 识别，仅操作低 6 bit 掩码 0x3f + bit28 VIP 标志 0x10000000）
 # ═══════════════════════════════════════════════════════════════
-#   上传：ip6tables -m mac --mac-source MAC -j MARK --set-xmark {0|2-30|31}/0x3f
-#   下载：ebtables  -p ipv6 -d MAC -j mark --mark-and 0xffffffc0 / --mark-or {32|34-62|63}
+#   上传：ip6tables -m mac --mac-source MAC -j MARK --set-xmark {0|2-29|31}/0x3f
+#         VIP 另置 MARK/CONNMARK 0x10000000/0x10000000 供 WAN/VLAN/PPPoE/IFB CAKE & CPU-TX 识别
+#   下载：ebtables  -p ipv6 -d MAC -j mark --mark-and 0xffffffc0 / --mark-or {32|34-61|63}
 #   VIP MAC 同步至 /sys/module/mtk_eqos_policy/parameters/vip_macs 供 HNAT & CAKE 识别。
 
 HNAT_DEBUGFS="${EQOS_HNAT_DEBUGFS:-/sys/kernel/debug/hnat}"
 rl_max_file="${EQOS_RL_MAX_FILE:-/tmp/rl_max_rates}"
 firewall_user="${EQOS_FIREWALL_USER:-/etc/firewall.user}"
+qos_active_param="${EQOS_QOS_ACTIVE_PARAM:-/sys/module/mtk_eqos_policy/parameters/qos_active}"
 
 ip6tables() {
     command ip6tables -w 10 "$@"
 }
 
-# Returns hash slot 2-30 (29 per-user slots)
+# Returns hash slot 2-29 (28 per-user slots; Q62 reserved uncapped for local LAN)
 generate_index() {
     local input="$1"
     local hash_value
     hash_value=$(printf '%s' "$input" | md5sum | cut -c1-8)
     local decimal_value=$((0x${hash_value}))
-    local index=$((decimal_value % 29 + 2))
+    local index=$((decimal_value % 28 + 2))
     echo $index
 }
 
@@ -87,6 +92,10 @@ cleanup_ipv6_mac_rules() {
     [ -n "$mac" ] || return 0
 
     if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
+        while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
+            -j MARK --set-xmark 0/0x10000000 2>/dev/null; do :; done
+        while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
+            -j CONNMARK --set-xmark 0/0x10000000 2>/dev/null; do :; done
         for d in 0 $(seq 2 31); do
             while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
                 -j MARK --set-xmark "$d/0x3f" 2>/dev/null; do :; done
@@ -107,19 +116,28 @@ cleanup_ipv6_mac_rules() {
 }
 
 stop_queues() {
-    if which ip6tables >/dev/null 2>&1; then
+    if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
         while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
     fi
-    if which ebtables >/dev/null 2>&1; then
+    if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
         while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
     fi
     local rc=0
+    if [ -w "$qos_active_param" ]; then
+        echo 0 > "$qos_active_param" || rc=1
+    fi
     echo 0 > "$HNAT_DEBUGFS/qos_toggle" || rc=1
-    if grep -qF "/etc/init.d/eqos start" "$firewall_user" 2>/dev/null; then
+    if [ -f "$firewall_user" ] && grep -qF "/etc/init.d/eqos start" "$firewall_user" 2>/dev/null; then
         sed -i '/\/etc\/init.d\/eqos start/d' "$firewall_user"
     fi
     echo "10 0" > "$HNAT_DEBUGFS/hnat_setting" || rc=1
     echo "11 30" > "$HNAT_DEBUGFS/hnat_setting" || rc=1
+    if command -v uci >/dev/null 2>&1; then
+        if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate 2>/dev/null)" = "5" ]; then
+            uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="30"
+            uci -q commit "turboacc"
+        fi
+    fi
     for i in $(seq 0 31); do
         echo 0 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || rc=1
     done
@@ -161,11 +179,11 @@ start_queues() {
         echo 0 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq0" || return 1
         echo 0 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq1" || return 1
     fi
-    # Q2-Q30: WRR per-user upload → sch2 (AF41, normal priority)
+    # Q2-Q29: WRR per-user upload → sch2 (BE, normal priority; Q30 reserved on sch2)
     for i in $(seq 2 30); do
         echo 2 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || return 1
     done
-    # Q31: Rate-limited upload WRR → sch2 (lower priority than VIP/game)
+    # Q31: Rate-limited upload WRR → sch2 (CS1 Bulk, lower priority than VIP/game)
     echo 2 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq31" || return 1
 
     # Q32 (VIP download): 80% cap; Q33 (109 Game download): 10% cap (floor 5000 kbps, <= 100%).
@@ -181,22 +199,35 @@ start_queues() {
         echo 1 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq32" || return 1
         echo 1 0 0 0 0 0 0 > "$HNAT_DEBUGFS/qdma_txq33" || return 1
     fi
-    # Q34-Q62: WRR per-user download → sch3 (AF41, normal priority)
-    for i in $(seq 34 62); do
+    # Q34-Q61: WRR per-user download → sch3 (BE, 28 user hash slots)
+    for i in $(seq 34 61); do
         echo 3 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || return 1
     done
-    # Q63: Rate-limited download WRR → sch3 (lower priority than VIP/game)
+    # Q62: Local router<->LAN uncapped SP queue → sch1 (Samba/SSH/LuCI/ARP full wire speed)
+    echo 1 0 0 0 0 0 4 > "$HNAT_DEBUGFS/qdma_txq62" || return 1
+    # Q63: Rate-limited download WRR → sch3 (CS1 Bulk, lower priority than VIP/game)
     echo 3 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq63" || return 1
 
     echo "11 5" > "$HNAT_DEBUGFS/hnat_setting" || return 1
     if command -v uci >/dev/null 2>&1; then
-        if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate)" != "5" ]; then
+        if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate 2>/dev/null)" != "5" ]; then
             uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
             uci -q commit "turboacc"
         fi
+        if [ "$(uci -q get firewall.eqos.path 2>/dev/null)" != "/usr/share/eqos/firewall.include" ] ||
+           [ "$(uci -q get firewall.eqos.reload 2>/dev/null)" != "1" ]; then
+            uci -q batch <<-EOF >/dev/null
+                set firewall.eqos=include
+                set firewall.eqos.type='script'
+                set firewall.eqos.path='/usr/share/eqos/firewall.include'
+                set firewall.eqos.reload='1'
+                commit firewall
+EOF
+        fi
     fi
-    if ! grep -qxF "/etc/init.d/eqos start" "$firewall_user" 2>/dev/null; then
-        echo "/etc/init.d/eqos start" >> "$firewall_user"
+    # Clean up legacy firewall.user entry (replaced by firewall.eqos UCI include with reload=1)
+    if [ -f "$firewall_user" ] && grep -qF "/etc/init.d/eqos start" "$firewall_user" 2>/dev/null; then
+        sed -i '/\/etc\/init.d\/eqos start/d' "$firewall_user"
     fi
     echo "10 1" > "$HNAT_DEBUGFS/hnat_setting" || return 1
 }
@@ -214,17 +245,20 @@ case "$1" in
         [ -n "$dl_arg" ] || dl_arg=0
         [ -n "$up_arg" ] || up_arg=0
         start_queues "$dl_arg" "$up_arg" || exit 1
-        # sch2: WRR for upload  (Q2-Q30 per-user, Q31 rate-limited WRR BE)
+        # sch2: WRR for upload  (Q2-Q29 per-user, Q31 rate-limited WRR CS1)
         if [ "$up_arg" -gt 0 ]; then
             echo 1 wrr $((up_arg * 1000)) > "$HNAT_DEBUGFS/qdma_sch2" || exit 1
         else
             echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch2" || exit 1
         fi
-        # sch3: WRR for download (Q34-Q62 per-user, Q63 rate-limited WRR BE)
+        # sch3: WRR for download (Q34-Q61 per-user, Q63 rate-limited WRR CS1)
         if [ "$dl_arg" -gt 0 ]; then
             echo 1 wrr $((dl_arg * 1000)) > "$HNAT_DEBUGFS/qdma_sch3" || exit 1
         else
             echo 0 wrr 10000000 > "$HNAT_DEBUGFS/qdma_sch3" || exit 1
+        fi
+        if [ -w "$qos_active_param" ]; then
+            echo 1 > "$qos_active_param" || exit 1
         fi
         ;;
 
@@ -258,6 +292,12 @@ case "$1" in
             if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
                 ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
                     -j MARK --set-xmark "$up_qid/0x3f" || exit 1
+                if [ "$up" -ne 0 ] || [ "$dl" -ne 0 ]; then
+                    ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
+                        -j MARK --set-xmark 0/0x10000000 || exit 1
+                    ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
+                        -j CONNMARK --set-xmark 0/0x10000000 || exit 1
+                fi
             fi
             if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
                 ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
@@ -278,8 +318,9 @@ case "$1" in
         echo "Queue layout:"
         echo "  Q0/Q32  : VIP SP        (static 192.168.11x.10-39 OR comment=64/vip; 80% cap)"
         echo "  Q1/Q33  : Game SP       (109.x UDP excluding bulk ports; 10% cap, min 5M)"
-        echo "  Q2-Q30/Q34-Q62: WRR AF41 per-user (eqos add rates=0, or eqos-dhcp.sh)"
-        echo "  Q31/Q63 : Rate-limit WRR BE (all rate-limited devices share)"
+        echo "  Q2-Q29/Q34-Q61: WRR BE per-user (eqos add rates=0, or eqos-dhcp.sh)"
+        echo "  Q62     : Local LAN SP uncapped (router<->LAN Samba/SSH/LuCI/ARP)"
+        echo "  Q31/Q63 : Rate-limit WRR CS1 (all rate-limited devices share)"
         echo "            hw max_rate = max(all up) for Q31, max(all dl) for Q63"
         ;;
 esac

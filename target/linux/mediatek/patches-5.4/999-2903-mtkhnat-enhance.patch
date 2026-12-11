@@ -151,15 +151,30 @@
  
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("Netfilter Core Team <coreteam@netfilter.org>");
-@@ -273,6 +275,25 @@
+@@ -273,6 +275,45 @@
  	return true;
  }
  
-+static struct hnat_desc {
++#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
++struct hnat_desc {
++	u32 entry : 15;
++	u32 filled : 3;
++	u32 crsn : 5;
++	u32 resv1 : 3;
++	u32 sport : 4;
++	u32 resv2 : 1;
++	u32 alg : 1;
++	u32 iface : 8;
++	u32 wdmaid : 2;
++	u32 rxid : 2;
++	u32 wcid : 10;
++	u32 bssid : 6;
++	u32 ipv4_rule_gen : 20;
++	u32 magic_tag_protect : 16;
++} __packed;
++#else
++struct hnat_desc {
 +	u32 entry : 14;
-+	#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
-+	u32 fill : 4;
-+	#endif
 +	u32 crsn : 5;
 +	u32 sport : 4;
 +	u32 alg : 1;
@@ -172,12 +187,17 @@
 +	u32 wcid : 10;
 +	u32 bssid : 6;
 +} __packed;
++#endif
++#define HNAT_MAGIC_TAG 0x6789
++#define FOE_INFO_LEN (10 + 3)
++#define IS_SPACE_AVAILABLE_HEAD(skb) (skb_headroom(skb) >= FOE_INFO_LEN)
 +#define HIT_BIND_KEEPALIVE_DUP_OLD_HDR 0x15
 +#define skb_hnat_reason(skb) (((struct hnat_desc *)(skb->head))->crsn)
++#define is_magic_tag_valid(skb) ((((struct hnat_desc *)((skb)->head))->magic_tag_protect) == HNAT_MAGIC_TAG)
  /* Returns one of the generic firewall policies, like NF_ACCEPT. */
  unsigned int
  ipt_do_table(struct sk_buff *skb,
-@@ -291,7 +312,12 @@
+@@ -291,7 +332,12 @@
  	const struct xt_table_info *private;
  	struct xt_action_param acpar;
  	unsigned int addend;
@@ -191,7 +211,7 @@
  	/* Initialization */
  	WARN_ON(!(table->valid_hooks & (1 << hook)));
  	local_bh_disable();
-@@ -302,9 +328,22 @@
+@@ -302,9 +348,24 @@
  	e = get_entry(table_base, private->hook_entry[hook]);
  	if (ipt_handle_default_rule(e, &verdict)) {
  		struct xt_counters *counter;
@@ -199,7 +219,9 @@
  		counter = xt_get_this_cpu_counter(&e->counters);
  		ADD_COUNTER(*counter, skb->len, 1);
 +		
-+		if (unlikely(skb_hnat_reason(skb) == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)){
++		if (unlikely(IS_SPACE_AVAILABLE_HEAD(skb) &&
++			     is_magic_tag_valid(skb) &&
++			     skb_hnat_reason(skb) == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)) {
 +		ct = nf_ct_get(skb, &ctinfo);
 +		if (ct) {
 +			acct = nf_conn_acct_find(ct);
@@ -215,11 +237,13 @@
  		local_bh_enable();
  		return verdict;
  	}
-@@ -360,6 +399,17 @@
+@@ -360,6 +421,19 @@
  
  		counter = xt_get_this_cpu_counter(&e->counters);
  		ADD_COUNTER(*counter, skb->len, 1);
-+		if (unlikely(skb_hnat_reason(skb) == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)){
++		if (unlikely(IS_SPACE_AVAILABLE_HEAD(skb) &&
++			     is_magic_tag_valid(skb) &&
++			     skb_hnat_reason(skb) == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)) {
 +		ct = nf_ct_get(skb, &ctinfo);
 +		if (ct) {
 +			acct = nf_conn_acct_find(ct);
@@ -245,15 +269,30 @@
  
  MODULE_LICENSE("GPL");
  MODULE_AUTHOR("Netfilter Core Team <coreteam@netfilter.org>");
-@@ -245,6 +247,25 @@
+@@ -245,6 +247,45 @@
  	return (void *)entry + entry->next_offset;
  }
  
-+static struct hnat_desc {
++#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
++struct hnat_desc {
++	u32 entry : 15;
++	u32 filled : 3;
++	u32 crsn : 5;
++	u32 resv1 : 3;
++	u32 sport : 4;
++	u32 resv2 : 1;
++	u32 alg : 1;
++	u32 iface : 8;
++	u32 wdmaid : 2;
++	u32 rxid : 2;
++	u32 wcid : 10;
++	u32 bssid : 6;
++	u32 ipv4_rule_gen : 20;
++	u32 magic_tag_protect : 16;
++} __packed;
++#else
++struct hnat_desc {
 +	u32 entry : 14;
-+	#if defined(CONFIG_MEDIATEK_NETSYS_RX_V2)
-+	u32 fill : 4;
-+	#endif
 +	u32 crsn : 5;
 +	u32 sport : 4;
 +	u32 alg : 1;
@@ -266,12 +305,17 @@
 +	u32 wcid : 10;
 +	u32 bssid : 6;
 +} __packed;
++#endif
++#define HNAT_MAGIC_TAG 0x6789
++#define FOE_INFO_LEN (10 + 3)
++#define IS_SPACE_AVAILABLE_HEAD(skb) (skb_headroom(skb) >= FOE_INFO_LEN)
 +#define HIT_BIND_KEEPALIVE_DUP_OLD_HDR 0x15
 +#define skb_hnat_reason(skb) (((struct hnat_desc *)(skb->head))->crsn)
++#define is_magic_tag_valid(skb) ((((struct hnat_desc *)((skb)->head))->magic_tag_protect) == HNAT_MAGIC_TAG)
  /* Returns one of the generic firewall policies, like NF_ACCEPT. */
  unsigned int
  ip6t_do_table(struct sk_buff *skb,
-@@ -262,7 +283,12 @@
+@@ -262,7 +303,12 @@
  	const struct xt_table_info *private;
  	struct xt_action_param acpar;
  	unsigned int addend;
@@ -285,7 +329,7 @@
  	/* Initialization */
  	stackidx = 0;
  	indev = state->in ? state->in->name : nulldevname;
-@@ -285,6 +311,7 @@
+@@ -285,6 +331,7 @@
  	cpu        = smp_processor_id();
  	table_base = private->entries;
  	jumpstack  = (struct ip6t_entry **)private->jumpstack[cpu];
@@ -293,12 +337,14 @@
  
  	/* Switch to alternate jumpstack if we're being invoked via TEE.
  	 * TEE issues XT_CONTINUE verdict on original skb so we must not
-@@ -321,7 +348,20 @@
+@@ -321,7 +368,22 @@
  
  		counter = xt_get_this_cpu_counter(&e->counters);
  		ADD_COUNTER(*counter, skb->len, 1);
 +		
-+		if (unlikely(skb_hnat_reason(skb) == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)){
++		if (unlikely(IS_SPACE_AVAILABLE_HEAD(skb) &&
++			     is_magic_tag_valid(skb) &&
++			     skb_hnat_reason(skb) == HIT_BIND_KEEPALIVE_DUP_OLD_HDR)) {
 +		ct = nf_ct_get(skb, &ctinfo);
 +		if (ct) {
 +			acct = nf_conn_acct_find(ct);

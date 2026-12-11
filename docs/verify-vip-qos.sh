@@ -29,10 +29,11 @@
 #        在 LuCI 中标记 comment=64 成为 VIP → Q0/Q32
 #
 # ┌─────────────────────────────────────────────────────┐
-# │  WRR 普通流量队列（per-user 隔离，AF41）            │
+# │  WRR 普通流量队列（per-user 隔离，BE）              │
 # ├─────────────────────────────────────────────────────┤
-# │  Q2-Q30  │ 上传  WRR AF41 — sch2，29 个用户槽位    │
-# │  Q34-Q62 │ 下载  WRR AF41 — sch3，29 个用户槽位    │
+# │  Q2-Q29  │ 上传  WRR BE  — sch2，28 个用户槽位      │
+# │  Q34-Q61 │ 下载  WRR BE  — sch3，28 个用户槽位      │
+# │  Q62     │ 本地  SP  不限速 — sch1 (Samba/SSH/LuCI) │
 # │                                                     │
 # │ 以下流量进入 WRR 普通槽（不管是 DHCP 还是手动 IP）: │
 # │  · 109.x 子网默认流量（TCP 及排除端口的 UDP，如 443/80）│
@@ -42,17 +43,17 @@
 # └─────────────────────────────────────────────────────┘
 #
 # ┌─────────────────────────────────────────────────────┐
-# │  限速设备队列（所有限速设备共享，BE）               │
+# │  限速设备队列（所有限速设备共享，CS1 Bulk）         │
 # ├─────────────────────────────────────────────────────┤
-# │  Q31 │ 限速上传  WRR BE — sch2                     │
-# │  Q63 │ 限速下载  WRR BE — sch3                     │
+# │  Q31 │ 限速上传  WRR CS1 — sch2                    │
+# │  Q63 │ 限速下载  WRR CS1 — sch3                    │
 # │                                                     │
 # │ 触发条件：eqos add 时 dl>0 或 up>0（支持单向限速，   │
 # │   0 速率方向仍走 per-user WRR 槽不误继承限速上限）  │
 # │ 硬件实现：Q31/Q63 的 max_rate shaper 设置为         │
 # │   所有限速设备中 up/dl 的最大值（kbps）。           │
 # │ 软路径协同：lan_tc_enabled=1 时启用 Mode A br-lan / │
-# │   ifb4eqos 按 IP 独立 TC 软限速覆盖代理及非 HNAT。  │
+# │   ifb4eqos 按 IP+MAC 独立 TC 软限速覆盖 IPv4/IPv6。 │
 # │ 状态文件：/tmp/rl_max_rates "<max_dl> <max_up>"     │
 # │          eqos 链末尾应用显式设备覆盖               │
 # └─────────────────────────────────────────────────────┘
@@ -60,29 +61,30 @@
 # 109.x 子网游戏加速（eqos 链 Plan B 静态规则）：
 #   192.168.109.0/24 UDP → Q1/Q33 SP EF（排除 QUIC/HTTP3 等 game_udp_exclude_ports）
 #   显式限速设备会被后续精确 IP 规则按方向覆盖回 Q31/Q63 或 WRR
-#   其余 109.x 流量（TCP、被排除端口 UDP）→ WRR 普通槽 Q2-30/Q34-62
+#   其余 109.x 流量（TCP、被排除端口 UDP）→ WRR 普通槽 Q2-29/Q34-61
 #
 # ═══════════════════════════════════════════════════════
 #  IPv6 队列分配规则（完整定义）
 # ═══════════════════════════════════════════════════════
 #
-# IPv6 流量只有 2 类，无 u32 IP 地址匹配，按 MAC 识别：
+# IPv6 流量按 MAC + 正交 mark bit28 (0x10000000) 识别，分为 3 类：
 #
-#  类型 1 — 普通流量 WRR：
-#    · ip6tables -m mac --mac-source → MARK=wrr_id (2-30)
-#    · ebtables -p ipv6 -d MAC → mark=wrr_dl (34-62)
-#    · 进入 WRR 普通槽，与 IPv4 对应设备共享同一 slot
+#  类型 1 — VIP 流量（SP 队列 Q0/Q32 + CAKE Tin 7）：
+#    · ip6tables eqos_vip -m mac --mac-source → MARK=0/0x3f + MARK/CONNMARK=0x10000000/0x10000000
+#    · ebtables eqos_vip -p ipv6 -d MAC → mark=32
+#    · WAN/VLAN/PPPoE/IFB CAKE 与 CPU-TX 通过 skb->mark/ct->mark & 0x10000000 及 vip_macs 识别
 #
-#  类型 2 — 限速流量（LuCI 配置限速设备）：
-#    · ip6tables -m mac --mac-source → MARK=31
+#  类型 2 — 普通流量 WRR：
+#    · ip6tables -m mac --mac-source → MARK=wrr_id (2-29)
+#    · ebtables -p ipv6 -d MAC → mark=wrr_dl (34-61)
+#    · 未知 IPv6 设备兜底 → Q2/Q34 WRR
+#
+#  类型 3 — 限速流量（LuCI 配置限速设备，IP 规则自动通过 ARP/neigh/DHCP 反查 MAC）：
+#    · ip6tables -m mac --mac-source → MARK=31/0x3f 且清零 0x10000000
 #    · ebtables -p ipv6 -d MAC → mark=63
-#    · 进入 Q31/Q63 限速队列（与 IPv4 限速设备共用）
+#    · br-lan / ifb4eqos TC 同步按 ether dst/src MAC 限速
 #
-# IPv6 VIP 注：当前架构不对 IPv6 VIP 设备设置 SP 队列。
-#   未知 IPv6 设备（无 MAC 规则）→ eqos 链尾部 --mark 0 兜底规则 → Q2/Q34 WRR
-#   WRR 普通设备 → ip6tables MAC MARK → wrr_id/wrr_dl
-#   限速设备   → ip6tables MAC MARK → 31/63
-#   IPv6 的 ip6tables FORWARD set-dscp 0 是故意设置的（dscp=0 让 HNAT 从
+#   注：IPv6 的 ip6tables FORWARD set-dscp 0 是故意设置的（dscp=0 让 HNAT 从
 #   skb->mark 读 QID，dscp≠0 会覆盖 skb->mark，破坏 per-device MAC 隔离）。
 #
 # ═══════════════════════════════════════════════════════
@@ -91,12 +93,13 @@
 #
 #   Q0        : VIP 上传   SP  EF   (sch0, 80% 上限)
 #   Q1        : 游戏上传   SP  EF   (sch0, 109.x UDP Plan B, 10% 上限, 保底 ≥5M)
-#   Q2-Q30    : 普通上传  WRR AF41  (sch2, per-user hash 槽)
-#   Q31       : 限速上传  WRR BE    (sch2, 所有限速设备共享)
+#   Q2-Q29    : 普通上传  WRR BE    (sch2, 28 个 per-user hash 槽; Q30 保留在 sch2)
+#   Q31       : 限速上传  WRR CS1   (sch2, 所有限速设备共享)
 #   Q32       : VIP 下载   SP  EF   (sch1, 80% 上限)
 #   Q33       : 游戏下载   SP  EF   (sch1, 109.x UDP Plan B, 10% 上限, 保底 ≥5M)
-#   Q34-Q62   : 普通下载  WRR AF41  (sch3, per-user hash 槽)
-#   Q63       : 限速下载  WRR BE    (sch3, 所有限速设备共享)
+#   Q34-Q61   : 普通下载  WRR BE    (sch3, 28 个 per-user hash 槽)
+#   Q62       : 本地 LAN   SP  不限速 (sch1, 路由器<->LAN Samba/SSH/LuCI/ARP)
+#   Q63       : 限速下载  WRR CS1   (sch3, 所有限速设备共享)
 
 PASS=0; FAIL=0
 ok()   { echo "  ✅  $*"; PASS=$((PASS+1)); }
@@ -109,10 +112,10 @@ iptables() {
 }
 
 echo "╔════════════════════════════════════════════════╗"
-echo "║   QoS 深度验证 v3  (新布局: SP/WRR/EF/AF41)   ║"
+echo "║   QoS 深度验证 v3  (新布局: SP/WRR/EF/BE/CS1)  ║"
 echo "╚════════════════════════════════════════════════╝"
 
-HNAT_DBG="/sys/kernel/debug/hnat"
+HNAT_DBG="${EQOS_HNAT_DEBUGFS:-/sys/kernel/debug/hnat}"
 QDMA="$HNAT_DBG"
 
 # ─────────────────────────────────────────────────────
@@ -156,10 +159,20 @@ check_queue() {
 
 check_queue 0  0 "VIP 上传 SP (80% cap)"
 check_queue 1  0 "游戏 上传 SP (10% cap, min 5M)"
-check_queue 31 2 "限速 上传 WRR"
+check_queue 31 2 "限速 上传 WRR (CS1)"
 check_queue 32 1 "VIP 下载 SP (80% cap)"
 check_queue 33 1 "游戏 下载 SP (10% cap, min 5M)"
-check_queue 63 3 "限速 下载 WRR"
+check_queue 62 1 "本地 LAN SP (不限速)"
+check_queue 63 3 "限速 下载 WRR (CS1)"
+
+if [ -f "$QDMA/qdma_txq62" ]; then
+    Q62_MAX_EN="$(awk '$1 == "max" { print $2; exit }' "$QDMA/qdma_txq62" 2>/dev/null)"
+    if [ "${Q62_MAX_EN:-0}" = "0" ]; then
+        ok "Q62 (本地 LAN SP): max_en=0 不限速 ✓"
+    else
+        fail "Q62 (本地 LAN SP): 期望 max_en=0 不限速, 实际 max_en=${Q62_MAX_EN}"
+    fi
+fi
 
 # ── Q0/Q32 (80%) 与 Q1/Q33 (10%, 保底 5M) 防饿死上限验证 ──
 # 匹配 hnat_debugfs.c 7-bit mantissa 量化规则: while (rate > 127) { rate /= 10; exp++; }
@@ -218,7 +231,7 @@ if [ "$CFG_DL" -gt 0 ]; then
 fi
 
 # ── Q31/Q63 硬件 max_rate shaper 验证 ──
-RL_MAX_FILE="/tmp/rl_max_rates"
+RL_MAX_FILE="${EQOS_RL_MAX_FILE:-/tmp/rl_max_rates}"
 if [ -f "$RL_MAX_FILE" ]; then
     read RL_MAX_DL RL_MAX_UP < "$RL_MAX_FILE" 2>/dev/null
     RL_MAX_DL=${RL_MAX_DL:-0}; RL_MAX_UP=${RL_MAX_UP:-0}
@@ -264,20 +277,20 @@ else
     info "Q31/Q63 max_rate shaper 应处于禁用状态"
 fi
 
-# Q2-30/Q34-62 调度器抽查（无条件）
-# 新架构：iptables_start_inital 始终将这些队列绑定到 sch2/sch3，
+# Q2-29/Q34-61 调度器抽查（无条件）
+# 新架构：start_queues 始终将这些队列绑定到 sch2/sch3，Q62 保留在 sch1 作本地不限速队列，
 # 无论 smarthqos 是否开启。smarthqos 只决定是否有 per-device HNAT 条目。
-info "验证 WRR 普通槽 Q2-30 → sch2，Q34-62 → sch3（无条件）"
-for q in 2 5 15 30; do
+info "验证 WRR 普通槽 Q2-29 → sch2，Q34-61 → sch3（无条件）"
+for q in 2 5 15 29; do
     check_queue $q 2 "WRR 普通槽 上传 Q${q}"
 done
-for q in 34 40 55 62; do
+for q in 34 40 55 61; do
     check_queue $q 3 "WRR 普通槽 下载 Q${q}"
 done
 
 SMART_ENABLED=$(uci -q get eqos.config.smarthqos 2>/dev/null)
 if [ "${SMART_ENABLED:-0}" = "1" ]; then
-    info "smarthqos=ON：eqos-dhcp.sh 为 DHCP 普通设备直接安装 DSCP/MAC mark 规则，HNAT 条目应分布在 Q2-30/Q34-62"
+    info "smarthqos=ON：eqos-dhcp.sh 为 DHCP 普通设备直接安装 DSCP/MAC mark 规则，HNAT 条目应分布在 Q2-29/Q34-61"
 else
     info "smarthqos=OFF：无 per-device HNAT 条目，但队列调度器已正确初始化"
 fi
@@ -400,15 +413,16 @@ iptables -t mangle -L eqos -v -n 2>/dev/null | grep DSCP | while read line; do
     case "$VAL" in
         0)  TAG="VIP 上传 → Q0 SP EF" ;;
         32) TAG="VIP 下载 → Q32 SP EF" ;;
-        31) TAG="限速 上传 → Q31 WRR BE" ;;
-        63) TAG="限速 下载 → Q63 WRR BE" ;;
-        1)  TAG="游戏上传 → Q1 SP" ;;
-        33) TAG="游戏下载 → Q33 SP" ;;
+        31) TAG="限速 上传 → Q31 WRR CS1" ;;
+        63) TAG="限速 下载 → Q63 WRR CS1" ;;
+        1)  TAG="游戏上传 → Q1 SP EF" ;;
+        33) TAG="游戏下载 → Q33 SP EF" ;;
+        62) TAG="本地 LAN → Q62 SP 不限速" ;;
         *)
-            if [ "$VAL" -ge 2 ] && [ "$VAL" -le 30 ] 2>/dev/null; then
-                TAG="WRR 普通槽 上传 Q${VAL} WRR AF41"
-            elif [ "$VAL" -ge 34 ] && [ "$VAL" -le 62 ] 2>/dev/null; then
-                TAG="WRR 普通槽 下载 Q${VAL} WRR AF41"
+            if [ "$VAL" -ge 2 ] && [ "$VAL" -le 29 ] 2>/dev/null; then
+                TAG="WRR 普通槽 上传 Q${VAL} WRR BE"
+            elif [ "$VAL" -ge 34 ] && [ "$VAL" -le 61 ] 2>/dev/null; then
+                TAG="WRR 普通槽 下载 Q${VAL} WRR BE"
             else
                 TAG="未知 DSCP=${VAL}"
             fi ;;
@@ -457,19 +471,20 @@ else
         qid = $1 + 0
         if      (qid == 0)               c0++
         else if (qid == 1)               c1++
-        else if (qid >= 2  && qid <= 30) cup++
+        else if (qid >= 2  && qid <= 29) cup++
         else if (qid == 31)              c31++
         else if (qid == 32)              c32++
         else if (qid == 33)              c33++
-        else if (qid >= 34 && qid <= 62) cdn++
+        else if (qid >= 34 && qid <= 61) cdn++
+        else if (qid == 62)              c62++
         else if (qid == 63)              c63++
         else                             unk++
     }
-    END { printf "%d %d %d %d %d %d %d %d %d\n",
-            c0+0,c32+0,c1+0,c33+0,cup+0,cdn+0,c31+0,c63+0,unk+0 }')
+    END { printf "%d %d %d %d %d %d %d %d %d %d\n",
+            c0+0,c32+0,c1+0,c33+0,cup+0,cdn+0,c31+0,c63+0,c62+0,unk+0 }')
     C0=${1:-0}; C32=${2:-0}; C1=${3:-0}; C33=${4:-0}
     CNT_UP=${5:-0}; CNT_DN=${6:-0}
-    C31=${7:-0}; C63=${8:-0}; UNK=${9:-0}
+    C31=${7:-0}; C63=${8:-0}; C62=${9:-0}; UNK=${10:-0}
 
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "VIP" "Q0"  "VIP 上传 SP EF"  "$C0"
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""   "Q32" "VIP 下载 SP EF"  "$C32"
@@ -477,26 +492,28 @@ else
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "游戏(109.x)" "Q1"  "游戏上传 109 UDP Plan B" "$C1"
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""             "Q33" "游戏下载 109 UDP Plan B" "$C33"
     echo "  ╠══════════════════╬═══════════╬══════════════════════════╬══════╣"
-    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "WRR普通" "Q2-30"  "WRR 普通上传 AF41" "$CNT_UP"
-    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""       "Q34-62" "WRR 普通下载 AF41" "$CNT_DN"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "WRR普通" "Q2-29"  "WRR 普通上传 BE" "$CNT_UP"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""       "Q34-61" "WRR 普通下载 BE" "$CNT_DN"
     echo "  ╠══════════════════╬═══════════╬══════════════════════════╬══════╣"
-    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "限速" "Q31" "限速上传 WRR BE" "$C31"
-    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""     "Q63" "限速下载 WRR BE" "$C63"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "本地LAN" "Q62" "本地 LAN SP 不限速" "$C62"
+    echo "  ╠══════════════════╬═══════════╬══════════════════════════╬══════╣"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "限速" "Q31" "限速上传 WRR CS1" "$C31"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""     "Q63" "限速下载 WRR CS1" "$C63"
     echo "  ╠══════════════════╬═══════════╬══════════════════════════╬══════╣"
 
     VIP_T=$((C0  + C32)); GAME_T=$((C1 + C33))
     WRR_T=$((CNT_UP + CNT_DN)); RATE_T=$((C31 + C63))
-    printf "  ║ %-16s ║ %-9s ║ VIP=%-4d 游戏=%-4d WRR=%-4d 限速=%-4d ║\n" \
-        "分类合计" "总=$TOTAL" "$VIP_T" "$GAME_T" "$WRR_T" "$RATE_T"
+    printf "  ║ %-16s ║ %-9s ║ VIP=%-3d 游戏=%-3d WRR=%-3d 本地=%-3d 限速=%-3d ║\n" \
+        "分类合计" "总=$TOTAL" "$VIP_T" "$GAME_T" "$WRR_T" "$C62" "$RATE_T"
     if [ "${UNK:-0}" -ne 0 ]; then
-        printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "⚠️ 未分类" "(其他qid)" "qid超出0-63范围" "$UNK"
+        printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "⚠️ 未分类" "(其他qid)" "保留或越界qid" "$UNK"
     fi
     echo "  ╚══════════════════╩═══════════╩══════════════════════════╩══════╝"
 
     # ── 分项展开：WRR per-slot 分布 ──
     echo ""
-    echo "  ┌── WRR 普通上传槽位分布（Q2-Q30，per-user）"
-    UP_SLOTS=$(echo "$_qids" | awk '$1>=2 && $1<=30 {print $1}' | sort -n | uniq -c)
+    echo "  ┌── WRR 普通上传槽位分布（Q2-Q29，per-user）"
+    UP_SLOTS=$(echo "$_qids" | awk '$1>=2 && $1<=29 {print $1}' | sort -n | uniq -c)
     if [ -n "$UP_SLOTS" ]; then
         echo "$UP_SLOTS" | while read cnt q; do
             printf "  │  Q%-2d: %3d\n" "$q" "$cnt"
@@ -507,8 +524,8 @@ else
     echo "  └──"
 
     echo ""
-    echo "  ┌── WRR 普通下载槽位分布（Q34-Q62，per-user）"
-    DN_SLOTS=$(echo "$_qids" | awk '$1>=34 && $1<=62 {print $1}' | sort -n | uniq -c)
+    echo "  ┌── WRR 普通下载槽位分布（Q34-Q61，per-user）"
+    DN_SLOTS=$(echo "$_qids" | awk '$1>=34 && $1<=61 {print $1}' | sort -n | uniq -c)
     if [ -n "$DN_SLOTS" ]; then
         echo "$DN_SLOTS" | while read cnt q; do
             printf "  │  Q%-2d: %3d\n" "$q" "$cnt"
@@ -548,7 +565,7 @@ else
     fi
 
     # 2. 验证 rl_max_file 状态与限速规则一致性（兼容单向限速）
-    RL_MAX_FILE="/tmp/rl_max_rates"
+    RL_MAX_FILE="${EQOS_RL_MAX_FILE:-/tmp/rl_max_rates}"
     if [ -f "$RL_MAX_FILE" ]; then
         read CHK_DL CHK_UP < "$RL_MAX_FILE" 2>/dev/null
         CHK_DL=${CHK_DL:-0}; CHK_UP=${CHK_UP:-0}
@@ -594,8 +611,9 @@ for q in $(seq 0 31); do
     case $q in
         0)  CAT="VIP";  LBL="VIP 上传 SP EF"              ;;
         1)  CAT="游戏"; LBL="游戏 109 UDP 上传 SP EF"   ;;
-        31) CAT="限速"; LBL="限速设备 上传 WRR BE(共享)"  ;;
-        *)  CAT="WRR";  LBL="WRR 普通上传 AF41"           ;;
+        30) CAT="保留"; LBL="保留 上传 WRR (sch2)"       ;;
+        31) CAT="限速"; LBL="限速设备 上传 WRR CS1(共享)" ;;
+        *)  CAT="WRR";  LBL="WRR 普通上传 BE"             ;;
     esac
     [ "$PKTS" != "0" ] && FLAG="◀" || FLAG=""
     printf "  Q%-4s | %-6s | %-26s | %-3s | %-10s | %s %s\n" \
@@ -615,8 +633,9 @@ for q in $(seq 32 63); do
     case $q in
         32) CAT="VIP";  LBL="VIP 下载 SP EF"              ;;
         33) CAT="游戏"; LBL="游戏 109 UDP 下载 SP EF"   ;;
-        63) CAT="限速"; LBL="限速设备 下载 WRR BE(共享)"  ;;
-        *)  CAT="WRR";  LBL="WRR 普通下载 AF41"           ;;
+        62) CAT="本地"; LBL="本地 LAN SP 不限速(sch1)"   ;;
+        63) CAT="限速"; LBL="限速设备 下载 WRR CS1(共享)" ;;
+        *)  CAT="WRR";  LBL="WRR 普通下载 BE"             ;;
     esac
     [ "$PKTS" != "0" ] && FLAG="◀" || FLAG=""
     printf "  Q%-4s | %-6s | %-26s | %-3s | %-10s | %s %s\n" \
@@ -638,19 +657,19 @@ _ipt() {
     iptables -t mangle -L "$1" -n -v -x 2>/dev/null | \
         grep "$2" | awk '{s+=$1} END{print s+0}'
 }
-# eqos + eqos_dhcp 上传 WRR 槽：DSCP 2-30 (0x02..0x1e)，排除默认 0.0.0.0/0、VIP(0x00)、游戏(0x01)、限速(0x1f)
+# eqos + eqos_dhcp 上传 WRR 槽：DSCP 2-29 (0x02..0x1d)，排除默认 0.0.0.0/0、VIP(0x00)、游戏(0x01)、限速(0x1f)
 _eq_up() {
     {
         iptables -t mangle -L eqos -n -v -x 2>/dev/null
         iptables -t mangle -L eqos_dhcp -n -v -x 2>/dev/null
-    } | awk '$1 ~ /^[0-9]+$/ && $8 != "0.0.0.0/0" && /DSCP set 0x(0[2-9a-f]|1[0-9a-e])($|[[:space:]])/ { s += $1 } END { print s + 0 }'
+    } | awk '$1 ~ /^[0-9]+$/ && $8 != "0.0.0.0/0" && /DSCP set 0x(0[2-9a-f]|1[0-9a-d])($|[[:space:]])/ { s += $1 } END { print s + 0 }'
 }
-# eqos + eqos_dhcp 下载 WRR 槽：DSCP 34-62 (0x22..0x3e)，排除默认 0.0.0.0/0、VIP(0x20)、游戏(0x21)、限速(0x3f)
+# eqos + eqos_dhcp 下载 WRR 槽：DSCP 34-61 (0x22..0x3d)，排除默认 0.0.0.0/0、VIP(0x20)、游戏(0x21)、本地(0x3e)、限速(0x3f)
 _eq_dn() {
     {
         iptables -t mangle -L eqos -n -v -x 2>/dev/null
         iptables -t mangle -L eqos_dhcp -n -v -x 2>/dev/null
-    } | awk '$1 ~ /^[0-9]+$/ && $9 != "0.0.0.0/0" && /DSCP set 0x(2[2-9a-f]|3[0-9a-e])($|[[:space:]])/ { s += $1 } END { print s + 0 }'
+    } | awk '$1 ~ /^[0-9]+$/ && $9 != "0.0.0.0/0" && /DSCP set 0x(2[2-9a-f]|3[0-9a-d])($|[[:space:]])/ { s += $1 } END { print s + 0 }'
 }
 
 # 第一次采样
@@ -663,7 +682,7 @@ A_DN=$(_eq_dn)                          # WRR 普通下载
 A_31=$(_ipt eqos "DSCP set 0x1f")      # 限速 上传 (DSCP=31=0x1f)
 A_63=$(_ipt eqos "DSCP set 0x3f")      # 限速 下载 (DSCP=63=0x3f)
 
-sleep 3
+sleep "${VERIFY_SAMPLE_SLEEP:-3}"
 
 # 第二次采样
 B_0=$(_ipt  eqos "DSCP set 0x00")
@@ -686,12 +705,12 @@ echo "  队列        | 期望流量               | pps（包/秒）"
 echo "  ------------|------------------------|-------------"
 printf "  Q0  (SP EF) | VIP 上传               | %s\n" "$(_pps $A_0  $B_0)"
 printf "  Q1  (SP EF) | 游戏 上传 109 UDP Plan B | %s\n" "$(_pps $A_1  $B_1)"
-printf "  Q2-30(WRR)  | smarthqos 上传 AF41    | %s\n" "$(_pps $A_UP $B_UP)"
-printf "  Q31 (WRR)   | 限速设备 上传 BE       | %s\n" "$(_pps $A_31 $B_31)"
+printf "  Q2-29(WRR)  | smarthqos 上传 BE      | %s\n" "$(_pps $A_UP $B_UP)"
+printf "  Q31 (WRR)   | 限速设备 上传 CS1      | %s\n" "$(_pps $A_31 $B_31)"
 printf "  Q32 (SP EF) | VIP 下载               | %s\n" "$(_pps $A_32 $B_32)"
 printf "  Q33 (SP EF) | 游戏 下载 109 UDP Plan B | %s\n" "$(_pps $A_33 $B_33)"
-printf "  Q34-62(WRR) | smarthqos 下载 AF41    | %s\n" "$(_pps $A_DN $B_DN)"
-printf "  Q63 (WRR)   | 限速设备 下载 BE       | %s\n" "$(_pps $A_63 $B_63)"
+printf "  Q34-61(WRR) | smarthqos 下载 BE      | %s\n" "$(_pps $A_DN $B_DN)"
+printf "  Q63 (WRR)   | 限速设备 下载 CS1      | %s\n" "$(_pps $A_63 $B_63)"
 
 echo ""
 echo "  ◀ 基于 iptables 包计数差值（每3秒）"
@@ -710,8 +729,8 @@ sep
 WRR_RULES=$(iptables -t mangle -L eqos_dhcp -n 2>/dev/null | grep "DSCP set 0x" |
     grep -oE 'set 0x[0-9a-f]+' | while read -r target hex; do printf '%d\n' "$hex"; done)
 if [ -n "$WRR_RULES" ]; then
-    BAD_WRR=$(echo "$WRR_RULES" | awk '!($1 >= 2 && $1 <= 30) && !($1 >= 34 && $1 <= 62) {bad++} END {print bad+0}')
-    [ "$BAD_WRR" -eq 0 ] && ok "DHCP 队列均在 WRR 范围" || fail "DHCP 发现 $BAD_WRR 条越界规则"
+    BAD_WRR=$(echo "$WRR_RULES" | awk '!($1 >= 2 && $1 <= 29) && !($1 >= 34 && $1 <= 61) {bad++} END {print bad+0}')
+    [ "$BAD_WRR" -eq 0 ] && ok "DHCP 队列均在 WRR 范围 (Q2-29 / Q34-61)" || fail "DHCP 发现 $BAD_WRR 条越界规则"
 else
     info "eqos_dhcp 当前无 WRR 规则"
 fi

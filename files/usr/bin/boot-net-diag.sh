@@ -9,23 +9,41 @@
 #    - 一键导出打包报告:    /usr/bin/boot-net-diag.sh dump -> /tmp/net-diag-report.txt
 # ═══════════════════════════════════════════════════════════════════════════
 
-DIAG_LOG="/var/log/boot_net_diag.log"
-PERSIST_LOG="/etc/boot_net_diag.last.log"
-FAIL_LOG="/var/log/boot_net_diag_fail.log"
-PERSIST_FAIL_LOG="/etc/boot_net_diag.fail.log"
-REPORT_FILE="/tmp/net-diag-report.txt"
+DIAG_LOG="${BOOT_DIAG_LOG:-/var/log/boot_net_diag.log}"
+PERSIST_LOG="${BOOT_DIAG_PERSIST_LOG:-/etc/boot_net_diag.last.log}"
+FAIL_LOG="${BOOT_DIAG_FAIL_LOG:-/var/log/boot_net_diag_fail.log}"
+PERSIST_FAIL_LOG="${BOOT_DIAG_PERSIST_FAIL_LOG:-/etc/boot_net_diag.fail.log}"
+REPORT_FILE="${BOOT_DIAG_REPORT_FILE:-/tmp/net-diag-report.txt}"
+LOG_MAX_BYTES="${BOOT_DIAG_LOG_MAX_BYTES:-131072}"
 
-. /lib/functions/mosdns-health.sh
+[ -r "${MOSDNS_HEALTH_SH:-/lib/functions/mosdns-health.sh}" ] && . "${MOSDNS_HEALTH_SH:-/lib/functions/mosdns-health.sh}"
 
-mkdir -p /var/log 2>/dev/null
+mkdir -p "$(dirname "$DIAG_LOG")" "$(dirname "$FAIL_LOG")" 2>/dev/null
 
 uptime_str() {
 	awk '{print $1}' /proc/uptime 2>/dev/null || echo "0"
 }
 
+rotate_log_if_needed() {
+	local target="$1" size
+	case "$target" in
+		"$DIAG_LOG"|"$FAIL_LOG") ;;
+		*) return 0 ;;
+	esac
+	[ -f "$target" ] || return 0
+	size="$(wc -c < "$target" 2>/dev/null | tr -d ' \t\r\n')"
+	case "$size" in
+		""|*[!0-9]*) return 0 ;;
+	esac
+	if [ "$size" -gt "$LOG_MAX_BYTES" ]; then
+		mv -f "$target" "${target}.prev" 2>/dev/null || : > "$target"
+	fi
+}
+
 log_to() {
 	local target="$1"
 	shift
+	rotate_log_if_needed "$target"
 	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+$(uptime_str)s] $*" >> "$target" 2>/dev/null
 }
 
@@ -34,7 +52,8 @@ collect_snapshot() {
 	local out="${2:-$DIAG_LOG}"
 	local listen_port global_srv host cached_ip http_code
 
-	listen_port="$(mosdns_dns_port)"
+	rotate_log_if_needed "$out"
+	listen_port="$(type mosdns_dns_port >/dev/null 2>&1 && mosdns_dns_port || echo 5335)"
 	global_srv="$(uci -q get shadowsocksr.@global[0].global_server)"
 
 	{
@@ -205,6 +224,7 @@ check_and_self_heal() {
 
 	if [ "$mosdns_ok" -eq 0 ] || [ "$ssr_ok" -eq 0 ]; then
 		log_to "$DIAG_LOG" "[boot-watch] preserving failure snapshot"
+		rotate_log_if_needed "$FAIL_LOG"
 		cp -f "$DIAG_LOG" "$FAIL_LOG" 2>/dev/null || true
 		collect_snapshot "boot-fail-before-heal" "$FAIL_LOG"
 		persist_tail "$FAIL_LOG" "$PERSIST_FAIL_LOG"

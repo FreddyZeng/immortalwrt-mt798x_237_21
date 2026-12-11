@@ -15,7 +15,7 @@ eqos_prepare_ipv4_policy() {
 }
 
 eqos_publish_ipv4_policy() {
-	local param="/sys/module/mtk_eqos_policy/parameters/ipv4_devices"
+	local param="${EQOS_IPV4_POLICY_PARAM:-/sys/module/mtk_eqos_policy/parameters/ipv4_devices}"
 	[ -e "$param" ] || return 0
 	# A zero-length write never invokes a sysfs store callback.
 	[ -s "$EQOS_STATE/ipv4-policy" ] || echo > "$EQOS_STATE/ipv4-policy"
@@ -37,10 +37,122 @@ eqos_wan_devs() {
 	) | awk 'NF && $0 ~ /^[a-zA-Z0-9_.:-]+$/ && !seen[$0]++'
 }
 
+eqos_enrich_client_macs() {
+	local clients="$1" leasefile neigh_file enriched
+	[ -r "$clients" ] || return 0
+	leasefile="$(uci -q get 'dhcp.@dnsmasq[0].leasefile' 2>/dev/null)"
+	[ -n "$leasefile" ] || leasefile=/tmp/dhcp.leases
+	[ -r "$leasefile" ] || leasefile=/dev/null
+
+	neigh_file="$EQOS_STATE/client-neigh"
+	enriched="$EQOS_STATE/clients-enriched"
+	ip neigh show 2>/dev/null > "$neigh_file" || : > "$neigh_file"
+
+	awk '
+		function valid_unicast_mac(m, c) {
+			m = tolower(m)
+			if (length(m) != 17) return 0
+			if (m !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) return 0
+			if (m == "00:00:00:00:00:00") return 0
+			c = substr(m, 2, 1)
+			if (c ~ /[13579bdf]/) return 0
+			return 1
+		}
+		FILENAME == ARGV[1] {
+			if (FNR == 1) next
+			if ($3 == "0x0") next
+			m = tolower($4)
+			if (valid_unicast_mac(m) && !ip2mac[$1]) ip2mac[$1] = m
+			next
+		}
+		FILENAME == ARGV[2] {
+			state = $NF
+			if (state == "FAILED" || state == "INCOMPLETE") next
+			m = ""
+			for (i = 2; i < NF; i++) {
+				if ($i == "lladdr") { m = tolower($(i + 1)); break }
+			}
+			if (valid_unicast_mac(m) && !ip2mac[$1]) ip2mac[$1] = m
+			next
+		}
+		FILENAME == ARGV[3] {
+			m = tolower($2)
+			if (valid_unicast_mac(m) && !ip2mac[$3]) ip2mac[$3] = m
+			next
+		}
+		{
+			ip = $1; mac = $5
+			if (ip != "-" && mac == "-" && ip2mac[ip] != "")
+				$5 = ip2mac[ip]
+			print $1, $2, $3, $4, $5, $6
+		}
+	' "$([ -r "${EQOS_ARP_FILE:-/proc/net/arp}" ] && echo "${EQOS_ARP_FILE:-/proc/net/arp}" || echo /dev/null)" \
+	  "$neigh_file" \
+	  "$leasefile" \
+	  "$clients" > "$enriched" || { rm -f "$neigh_file" "$enriched"; return 1; }
+	rm -f "$neigh_file"
+	mv -f "$enriched" "$clients" || { rm -f "$enriched"; return 1; }
+}
+
+eqos_changed_macs() {
+	awk '
+		function valid_unicast_mac(m, c) {
+			m = tolower(m)
+			if (length(m) != 17) return 0
+			if (m !~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/) return 0
+			if (m == "00:00:00:00:00:00") return 0
+			c = substr(m, 2, 1)
+			if (c ~ /[13579bdf]/) return 0
+			return 1
+		}
+		FILENAME == ARGV[1] {
+			m = tolower($5)
+			if (valid_unicast_mac(m)) old[m] = $2 ":" $3 ":" $4
+			next
+		}
+		{
+			m = tolower($5)
+			if (valid_unicast_mac(m)) new[m] = $2 ":" $3 ":" $4
+		}
+		END {
+			for (m in old) if (old[m] != new[m]) print m
+			for (m in new) if (!(m in old)) print m
+		}
+	' "$1" "$2"
+}
+
+eqos_rebind_macs() {
+	local file="${EQOS_HNAT_DEBUGFS:-/sys/kernel/debug/hnat}/invalidate_mac"
+	local input="$EQOS_STATE/foe-macs" batch="$EQOS_STATE/foe-mac-batch" line
+	[ -w "$file" ] || return 0
+	printf '%s\n' "$1" | awk '
+		{
+			m = tolower($0)
+			if (length(m) == 17 && m ~ /^([0-9a-f]{2}:){5}[0-9a-f]{2}$/ &&
+			    m != "00:00:00:00:00:00" && substr(m, 2, 1) !~ /[13579bdf]/ &&
+			    !seen[m]++)
+				print m
+		}
+	' | awk '
+		{
+			printf "%s%s", (count ? " " : ""), $0
+			count++
+			if (count == 128) { printf "\n"; count = 0 }
+		}
+		END { if (count) printf "\n" }
+	' > "$input" || return 1
+	while read -r line; do
+		[ -n "$line" ] || continue
+		printf '%s\n' "$line" > "$batch" || return 1
+		dd if="$batch" of="$file" bs=4096 2>/dev/null || return 1
+	done < "$input"
+	rm -f "$input" "$batch"
+}
+
 eqos_sync_vip_macs() {
 	local clients="${1:-/dev/null}" ipv6="${2:-0}"
-	local param="/sys/module/mtk_eqos_policy/parameters/vip_macs"
-	local leasefile neigh_file mac_file param_file mac
+	local param="${EQOS_VIP_MACS_PARAM:-/sys/module/mtk_eqos_policy/parameters/vip_macs}"
+	local leasefile neigh_file mac_file param_file prev_file changed_macs mac
 	leasefile="$(uci -q get 'dhcp.@dnsmasq[0].leasefile' 2>/dev/null)"
 	[ -n "$leasefile" ] || leasefile=/tmp/dhcp.leases
 	[ -r "$leasefile" ] || leasefile=/dev/null
@@ -48,6 +160,7 @@ eqos_sync_vip_macs() {
 	neigh_file="$EQOS_STATE/vip-neigh"
 	mac_file="$EQOS_STATE/vip-macs"
 	param_file="$EQOS_STATE/vip-macs-param"
+	prev_file="$EQOS_STATE/vip-macs-applied"
 	ip neigh show 2>/dev/null > "$neigh_file" || : > "$neigh_file"
 
 	awk '
@@ -121,7 +234,7 @@ eqos_sync_vip_macs() {
 			}
 		}
 	' "$clients" \
-	  "$([ -r /proc/net/arp ] && echo /proc/net/arp || echo /dev/null)" \
+	  "$([ -r "${EQOS_ARP_FILE:-/proc/net/arp}" ] && echo "${EQOS_ARP_FILE:-/proc/net/arp}" || echo /dev/null)" \
 	  "$neigh_file" \
 	  "$leasefile" | sort -u | head -n 128 > "$mac_file" || return 1
 	rm -f "$neigh_file"
@@ -138,7 +251,8 @@ eqos_sync_vip_macs() {
 	fi
 
 	if [ "$ipv6" = 1 ]; then
-		if which ip6tables >/dev/null 2>&1; then
+		if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1) &&
+		   command -v ip6tables-restore >/dev/null 2>&1; then
 			(
 				echo '*mangle'
 				echo ':eqos_vip - [0:0]'
@@ -146,11 +260,13 @@ eqos_sync_vip_macs() {
 				while read -r mac; do
 					[ -n "$mac" ] || continue
 					echo "-A eqos_vip -m mac --mac-source $mac -j MARK --set-xmark 0/0x3f"
+					echo "-A eqos_vip -m mac --mac-source $mac -j MARK --set-xmark 0x10000000/0x10000000"
+					echo "-A eqos_vip -m mac --mac-source $mac -j CONNMARK --set-xmark 0x10000000/0x10000000"
 				done < "$mac_file"
 				echo 'COMMIT'
 			) | ip6tables-restore --wait=10 --noflush || return 1
 		fi
-		if which ebtables >/dev/null 2>&1; then
+		if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
 			ebtables -t nat -N eqos_vip 2>/dev/null || true
 			ebtables -t nat -F eqos_vip || return 1
 			while read -r mac; do
@@ -161,12 +277,27 @@ eqos_sync_vip_macs() {
 		fi
 	fi
 
+	changed_macs="$(awk '
+		FILENAME == ARGV[1] { old[$1] = 1; next }
+		{ new[$1] = 1 }
+		END {
+			for (m in old) if (!(m in new)) print m
+			for (m in new) if (!(m in old)) print m
+		}
+	' "$([ -r "$prev_file" ] && echo "$prev_file" || echo /dev/null)" "$mac_file")"
+	[ -z "$changed_macs" ] || eqos_rebind_macs "$changed_macs" || return 1
+	cp -f "$mac_file" "$prev_file" || return 1
+
 	log_debug "VIP MAC table synced (count=$(wc -l < "$mac_file"))"
 }
 
 eqos_clear_vip_macs() {
-	local param="/sys/module/mtk_eqos_policy/parameters/vip_macs"
-	rm -f "$EQOS_STATE/vip-macs" "$EQOS_STATE/vip-macs-param" "$EQOS_STATE/vip-neigh"
+	local param="${EQOS_VIP_MACS_PARAM:-/sys/module/mtk_eqos_policy/parameters/vip_macs}"
+	local prev_file="$EQOS_STATE/vip-macs-applied"
+	if [ -s "$prev_file" ]; then
+		eqos_rebind_macs "$(cat "$prev_file")" || true
+	fi
+	rm -f "$EQOS_STATE/vip-macs" "$EQOS_STATE/vip-macs-param" "$EQOS_STATE/vip-neigh" "$prev_file"
 	if [ -e "$param" ]; then
 		printf '\n' | dd of="$param" bs=4096 2>/dev/null || true
 	fi
@@ -193,7 +324,7 @@ eqos_changed_addrs() {
 }
 
 eqos_rebind_ipv4() {
-	local file="/sys/kernel/debug/hnat/invalidate_ipv4" input="$EQOS_STATE/foe-prefixes"
+	local file="${EQOS_HNAT_DEBUGFS:-/sys/kernel/debug/hnat}/invalidate_ipv4" input="$EQOS_STATE/foe-prefixes"
 	[ -w "$file" ] || return 0
 	printf '%s\n' "$1" | awk 'NF && !seen[$0]++' | awk '
 		BEGIN { printf "all" }
@@ -246,7 +377,7 @@ eqos_ipv4_rules() {
 			while read -r ip dl up kind mac binding; do
 				[ "$ip" != "-" ] && [ "$kind" = regular ] || continue
 				hash="$(printf '%s' "$ip" | md5sum | cut -c1-8)"
-				mark=$((0x$hash % 29 + 2))
+				mark=$((0x$hash % 28 + 2))
 				echo "-A eqos -s $ip/32 -j DSCP --set-dscp $mark"
 				echo "-A eqos -d $ip/32 -j DSCP --set-dscp $((mark + 32))"
 			done < "$effective"
@@ -293,7 +424,7 @@ eqos_ipv4_rules() {
 			while read -r ip dl up kind mac binding; do
 				[ "$ip" != "-" ] && [ "$kind" = limited ] || continue
 				hash="$(printf '%s' "$ip" | md5sum | cut -c1-8)"
-				mark=$((0x$hash % 29 + 2))
+				mark=$((0x$hash % 28 + 2))
 				if [ "${up:-0}" -gt 0 ]; then
 					echo "-A eqos -s $ip/32 -j DSCP --set-dscp 31"
 				else

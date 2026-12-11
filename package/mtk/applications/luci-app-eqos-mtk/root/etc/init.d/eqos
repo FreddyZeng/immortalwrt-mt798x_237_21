@@ -8,6 +8,7 @@ extra_command "dhcp_reconcile" "Refresh EQOS classification from current DHCP le
 
 : "${EQOS_LOCK:=/var/lock/eqos_init.lock}"
 : "${EQOS_STATE:=/var/run/eqos}"
+: "${EQOS_HNAT_DEBUGFS:=/sys/kernel/debug/hnat}"
 : "${BOOT_DIAG_LOG:=/var/log/boot_net_diag.log}"
 
 . /lib/functions/eqos-wan.sh
@@ -111,30 +112,32 @@ parse_device() {
 eqos_cleanup_temp_files() {
 	rm -f "$EQOS_STATE/clients-next" "$EQOS_STATE/clients-next.awk" \
 		"$EQOS_STATE/clients-next.sorted" "$EQOS_STATE/clients-next.dedup" \
+		"$EQOS_STATE/clients-enriched" "$EQOS_STATE/client-neigh" \
 		"$EQOS_STATE/ipv4-policy" "$EQOS_STATE/ipv4-clients" \
 		"$EQOS_STATE/foe-prefixes" "$EQOS_STATE/foe-batch" \
+		"$EQOS_STATE/foe-macs" "$EQOS_STATE/foe-mac-batch" \
 		"$EQOS_STATE/dhcp-leases" "$EQOS_STATE/dhcp-pairs" \
-		"$EQOS_STATE/wan-next"
+		"$EQOS_STATE/wan-next" "$EQOS_STATE/wan-devs-next"
 }
 
 stop_locked() {
-	local wan_policy_changed=0 affected rc=0
+	local wan_policy_changed=0 affected affected_macs rc=0
 	eqos_tc_stop || rc=1
 	loadbalance "" /dev/null || rc=1
 	eqos_ipv4_rules /dev/null 0 0 || rc=1
-	if which ip6tables >/dev/null 2>&1; then
+	if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
 		while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
 		ip6tables -t mangle -F eqos 2>/dev/null || true
 		ip6tables -t mangle -F eqos_dhcp 2>/dev/null || true
 		ip6tables -t mangle -F eqos_vip 2>/dev/null || true
 	fi
-	if which ebtables >/dev/null 2>&1; then
+	if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
 		while ebtables -t nat -D POSTROUTING -p ipv6 -j eqos 2>/dev/null; do :; done
 		ebtables -t nat -F eqos 2>/dev/null || true
 		ebtables -t nat -F eqos_dhcp 2>/dev/null || true
 		ebtables -t nat -F eqos_vip 2>/dev/null || true
 	fi
-	rm -f "$EQOS_STATE/active"
+	rm -f "$EQOS_STATE/active" "$EQOS_STATE/wan-devs"
 	eqos stop || rc=1
 	eqos_clear_vip_macs
 	eqos_prepare_ipv4_policy /dev/null && eqos_publish_ipv4_policy || return 1
@@ -142,6 +145,8 @@ stop_locked() {
 		affected="$(eqos_lan_prefixes)"
 		if [ -f "$EQOS_STATE/clients" ]; then
 			affected="$(printf '%s\n' "$affected"; eqos_changed_addrs "$EQOS_STATE/clients" /dev/null)"
+			affected_macs="$(eqos_changed_macs "$EQOS_STATE/clients" /dev/null)"
+			[ -z "$affected_macs" ] || eqos_rebind_macs "$affected_macs" || return 1
 		fi
 		eqos_rebind_ipv4 "$affected" || return 1
 	fi
@@ -216,13 +221,14 @@ apply_locked() {
 			return 1
 		}
 	rm -f "$clients.awk" "$clients.sorted"
+	eqos_enrich_client_macs "$clients" || return 1
 	eqos_prepare_ipv4_policy "$clients" || return 1
 	loadbalance "$interfaces" "$clients" || return 1
 	: > "$EQOS_STATE/installing" || return 1
 	rm -f "$EQOS_STATE/active"
 	eqos start "$download" "$upload" || return 1
 
-	if which ip6tables >/dev/null 2>&1; then
+	if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
 		ip6tables -t mangle -N eqos 2>/dev/null || true
 		ip6tables -t mangle -N eqos_dhcp 2>/dev/null || true
 		ip6tables -t mangle -N eqos_vip 2>/dev/null || true
@@ -233,7 +239,7 @@ apply_locked() {
 			ip6tables -t mangle -F eqos_vip 2>/dev/null || true
 		fi
 	fi
-	if which ebtables >/dev/null 2>&1; then
+	if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
 		ebtables -t nat -N eqos 2>/dev/null || true
 		ebtables -t nat -N eqos_dhcp 2>/dev/null || true
 		ebtables -t nat -N eqos_vip 2>/dev/null || true
@@ -245,16 +251,18 @@ apply_locked() {
 		fi
 	fi
 	if [ "$ipv6" = 1 ]; then
-		if which ip6tables >/dev/null 2>&1; then
+		if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
 			ip6tables -t mangle -A eqos -i br-lan -j DSCP --set-dscp 0 || return 1
 			ip6tables -t mangle -A eqos -o br-lan -j DSCP --set-dscp 0 || return 1
+			ip6tables -t mangle -A eqos -i br-lan -j MARK --set-xmark 0/0x10000000 || return 1
+			ip6tables -t mangle -A eqos -i br-lan -j CONNMARK --set-xmark 0/0x10000000 || return 1
 			ip6tables -t mangle -A eqos -i br-lan -m mark --mark 0/0x3f -j MARK --set-xmark 2/0x3f || return 1
 			if [ "$smarthqos" = 1 ]; then
 				ip6tables -t mangle -A eqos -j eqos_dhcp || return 1
 			fi
 			ip6tables -t mangle -A FORWARD -j eqos || return 1
 		fi
-		if which ebtables >/dev/null 2>&1; then
+		if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
 			ebtables -t nat -A eqos -p ipv6 --mark 0/0x3f -j mark --mark-or 34 --mark-target CONTINUE || return 1
 			if [ "$smarthqos" = 1 ]; then
 				ebtables -t nat -A eqos -p ipv6 -j eqos_dhcp || return 1
@@ -264,18 +272,18 @@ apply_locked() {
 	fi
 
 	if [ "$smarthqos" = 1 ]; then
-		for i in $(seq 2 30); do
+		for i in $(seq 2 29); do
 			if [ "$upload" -ne 0 ]; then
-				echo 2 1 "$((upload * 225))" 1 "$((upload * 1000))" 4 1 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+				echo 2 1 "$((upload * 225))" 1 "$((upload * 1000))" 4 1 > "$EQOS_HNAT_DEBUGFS/qdma_txq$i" || return 1
 			else
-				echo 2 0 0 0 0 4 4 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+				echo 2 0 0 0 0 4 4 > "$EQOS_HNAT_DEBUGFS/qdma_txq$i" || return 1
 			fi
 		done
-		for i in $(seq 34 62); do
+		for i in $(seq 34 61); do
 			if [ "$download" -ne 0 ]; then
-				echo 3 1 "$((download * 200))" 1 "$((download * 1000))" 4 1 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+				echo 3 1 "$((download * 200))" 1 "$((download * 1000))" 4 1 > "$EQOS_HNAT_DEBUGFS/qdma_txq$i" || return 1
 			else
-				echo 3 0 0 0 0 4 4 > "/sys/kernel/debug/hnat/qdma_txq$i" || return 1
+				echo 3 0 0 0 0 4 4 > "$EQOS_HNAT_DEBUGFS/qdma_txq$i" || return 1
 			fi
 		done
 	fi
@@ -289,10 +297,10 @@ apply_locked() {
 	done < "$clients"
 
 	if [ "$ipv6" = 1 ]; then
-		if which ip6tables >/dev/null 2>&1; then
+		if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
 			ip6tables -t mangle -A eqos -j eqos_vip || return 1
 		fi
-		if which ebtables >/dev/null 2>&1; then
+		if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
 			ebtables -t nat -A eqos -p ipv6 -j eqos_vip || return 1
 		fi
 	fi
@@ -306,6 +314,11 @@ apply_locked() {
 	done < "$clients"
 
 	eqos_ipv4_rules "$clients" "$smarthqos" 1 "$game_udp_exclude_ports" || return 1
+	eqos_wan_devs | sort > "$EQOS_STATE/wan-devs-next" || return 1
+	if [ ! -r "$EQOS_STATE/wan-devs" ] || ! cmp -s "$EQOS_STATE/wan-devs" "$EQOS_STATE/wan-devs-next"; then
+		wan_policy_changed=1
+	fi
+	mv -f "$EQOS_STATE/wan-devs-next" "$EQOS_STATE/wan-devs" || return 1
 	eqos_publish_ipv4_policy || return 1
 	eqos_sync_vip_macs "$clients" "$ipv6" || return 1
 	if ! eqos_tc_apply "$clients" "$lan_tc_enabled"; then
@@ -313,7 +326,7 @@ apply_locked() {
 		logger -t eqos -p daemon.err "eqos_tc_apply failed; degrading gracefully while keeping hardware HNAT QDMA / VIP / Game / Multi-WAN QoS active" 2>/dev/null || true
 		log_boot_diag "eqos_tc_apply failed; keeping hardware HNAT QoS active"
 	fi
-	echo 1 > /sys/kernel/debug/hnat/qos_toggle || return 1
+	echo 1 > "$EQOS_HNAT_DEBUGFS/qos_toggle" || return 1
 	if [ "$smarthqos" = 1 ]; then
 		eqos_dhcp_rules "$clients" "$ipv6" || return 1
 	elif [ -f "$EQOS_STATE/dhcp-applied" ]; then
@@ -327,6 +340,7 @@ apply_locked() {
 		affected="$(printf '%s\n' "$affected"; eqos_lan_prefixes)"
 	fi
 	eqos_rebind_ipv4 "$affected" || return 1
+	eqos_rebind_macs "$(eqos_changed_macs "$previous" "$clients")" || return 1
 
 	mv -f "$clients" "$EQOS_STATE/clients" || return 1
 	echo "$smarthqos $ipv6" > "$EQOS_STATE/active" || return 1
@@ -366,10 +380,23 @@ reload_service() {
 }
 
 dhcp_reconcile() {
-	local smarthqos ipv6 rc=0
+	local smarthqos ipv6 rc=0 probe_clients="$EQOS_STATE/clients-next"
 	eqos_lock || return 1
 	if [ -r "$EQOS_STATE/active" ] &&
 	   read -r smarthqos ipv6 < "$EQOS_STATE/active"; then
+		if [ -r "$EQOS_STATE/clients" ] &&
+		   awk '$1 != "-" && $4 == "limited" && $5 == "-" { found=1; exit } END { exit !found }' "$EQOS_STATE/clients"; then
+			cp -f "$EQOS_STATE/clients" "$probe_clients" &&
+				eqos_enrich_client_macs "$probe_clients"
+			if [ -f "$probe_clients" ] && ! cmp -s "$EQOS_STATE/clients" "$probe_clients"; then
+				rm -f "$probe_clients"
+				apply_locked || rc=1
+				eqos_cleanup_temp_files
+				eqos_unlock
+				return "$rc"
+			fi
+			rm -f "$probe_clients"
+		fi
 		eqos_sync_vip_macs "$EQOS_STATE/clients" "$ipv6" || rc=1
 		if [ "$smarthqos" = 1 ]; then
 			eqos_dhcp_rules "$EQOS_STATE/clients" "$ipv6" || rc=1

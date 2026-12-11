@@ -20,8 +20,8 @@ msgid "Apply MAC-based IPv6 HNAT QoS (VIP MAC / WRR / rate-limit). Multi-WAN loa
 msgstr "启用基于 MAC 地址的 IPv6 HNAT QoS（支持 VIP MAC / WRR 公平队列 / 限速）；上方多 WAN 负载均衡仅对 IPv4 生效。"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:38
-msgid "Automatically hash DHCP hosts into 29 hardware WRR slots (Q2-Q30 / Q34-Q62) for per-device fairness. Fully compatible with VIP, 109 Game UDP, and fixed rate limits."
-msgstr "自动将 DHCP 主机哈希分配至 29 个硬件 WRR 队列槽位（Q2–Q30 / Q34–Q62）实现设备间公平调度，完全兼容 VIP、109 游戏 UDP 与固定限速。"
+msgid "Automatically hash DHCP hosts into 28 hardware WRR slots (Q2-Q29 / Q34-Q61) for per-device fairness. Fully compatible with VIP, 109 Game UDP, and fixed rate limits."
+msgstr "自动将 DHCP 主机哈希分配至 28 个硬件 WRR 队列槽位（Q2–Q29 / Q34–Q61）实现设备间公平调度，完全兼容 VIP、109 游戏 UDP 与固定限速。"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:28
 msgid "Comma-separated WAN interface names (up to 15, indexed 0-14; e.g. pppoe-wan,eth1). Set distinct gateway metrics first. Leave blank to disable and follow system routing / mwan3."
@@ -63,7 +63,7 @@ msgid "Grant UCI access for luci-app-eqos"
 msgstr "授予 luci-app-eqos 访问 UCI 配置的权限"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:19
-msgid "Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited BE)."
+msgid "Hardware-accelerated QoS service (Compatible with MediaTek HNAT + CAKE 4-level priority: VIP SP > 109 Game UDP SP > WRR Fair Queue > Rate-Limited CS1)."
 msgstr "硬件加速 QoS 服务（兼容 MediaTek HNAT + CAKE 四级优先级：VIP 绝对优先 > 109 游戏 UDP 优先 > WRR 公平队列 > 限速共享队列）。"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:100
