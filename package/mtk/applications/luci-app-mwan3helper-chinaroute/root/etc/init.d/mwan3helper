@@ -7,12 +7,15 @@ USE_PROCD=1
 
 MWAN3HELPER_MARK="0x20000000/0x20000000"
 MWAN3HELPER_CLEAR_MARK="0/0x20000000"
-MWAN3HELPER_TABLE="290"
+# EQoS allocates 2<slot>0 for slots 0..14, including 290.
+MWAN3HELPER_TABLE="12900"
+MWAN3HELPER_PENDING="/var/run/mwan3helper.rollback"
 
 iptables() {
 	command iptables -w 10 "$@"
 }
 
+# Only direct PREROUTING entries from the previous implementation.
 cleanup_iptables_rules() {
 	local dns="$1"
 
@@ -32,18 +35,498 @@ cleanup_iptables_rules() {
 	fi
 }
 
-start_service() {
-	local en dns dev dnsen mode dnsserver
+mwan3helper_log() {
+	logger -t mwan3helper -p daemon.debug "routing op=$$ table=$MWAN3HELPER_TABLE $*" 2>/dev/null || true
+}
+
+# A checkpoint may outlive the successful kernel transaction. Put its
+# identity on an existing rule, in the very same mangle COMMIT.
+new_commit_id() {
+	local uuid
+	IFS= read -r uuid < /proc/sys/kernel/random/uuid || return 1
+	printf 'm3h-%s\n' "$uuid"
+}
+
+# Keep the old chain live until the entire mangle transaction commits.
+publish_marks() {
+	local action="$1" mode="$2" dns="$3" snapshot jumps rc
+	snapshot="$(iptables -t mangle -S PREROUTING)" || {
+		rc=$?
+		mwan3helper_log "phase=mark_read result=failed rc=$rc"
+		return "$rc"
+	}
+	jumps="$(printf '%s\n' "$snapshot" | awk 'NF == 4 && $1 == "-A" && $2 == "PREROUTING" && $3 == "-j" && $4 == "mwan3helper" {n++} END {print n+0}')" || return 1
+	{
+		echo '*mangle'
+		echo ':mwan3helper - [0:0]'
+		echo '-F mwan3helper'
+		if [ "$action" = enable ]; then
+			if [ "$mode" = 0 ]; then
+				echo "-A mwan3helper -i br-lan -j MARK --set-xmark $MWAN3HELPER_MARK"
+				echo "-A mwan3helper -i br-lan -m set --match-set cn dst -j MARK --set-xmark $MWAN3HELPER_CLEAR_MARK"
+			fi
+			echo "-A mwan3helper -i br-lan -m set --match-set gfwlist dst -m comment --comment $commit_id -j MARK --set-xmark $MWAN3HELPER_MARK"
+			echo "-A mwan3helper -s $dns -j MARK --set-xmark $MWAN3HELPER_CLEAR_MARK"
+			[ "$jumps" -gt 0 ] || echo '-A PREROUTING -j mwan3helper'
+			jumps=$((jumps - 1))
+		fi
+		while [ "$jumps" -gt 0 ]; do
+			echo '-D PREROUTING -j mwan3helper'
+			jumps=$((jumps - 1))
+		done
+		[ "$action" = enable ] || echo '-X mwan3helper'
+		echo COMMIT
+	} | iptables-restore --wait=10 --noflush || {
+		rc=$?
+		mwan3helper_log "phase=mark_publish result=failed rc=$rc action=$action"
+		return "$rc"
+	}
+	mwan3helper_log "phase=mark_publish result=ok action=$action"
+}
+
+# Read a single UCI snapshot under the service lock. A failed load is never
+# an instruction to remove a running configuration.
+read_helper_config() {
+	local rc
+	config_load mwan3helper || {
+		rc=$?
+		mwan3helper_log "phase=config_read result=failed rc=$rc"
+		return "$rc"
+	}
+	config_get helper_enabled config enabled
+	case "$helper_enabled" in
+		0|1) ;;
+		*) mwan3helper_log "phase=config_read result=failed reason=enabled"; return 1 ;;
+	esac
+}
+
+# Asking for all tables also works before the first route creates table 12900.
+# Only a single default of the exact form written by this service is restorable.
+helper_route() {
+	local routes
+	routes="$(ip -4 route show table all exact default)" || return $?
+	printf '%s\n' "$routes" | awk -v table="$MWAN3HELPER_TABLE" '
+		$1 == "default" {
+			t = via = dev = proto = ""; unsupported = 0
+			for (i=2; i<=NF; i++) {
+				if ($i=="table") t=$(++i)
+				else if ($i=="via") via=$(++i)
+				else if ($i=="dev") dev=$(++i)
+				else if ($i=="proto") proto=$(++i)
+				else if ($i!="linkdown") unsupported=1
+			}
+			if (t != table) next
+			if (++found > 1 || unsupported || proto != "static" ||
+			    via !~ /^[0-9.]+$/ || dev !~ /^[a-zA-Z0-9_.:-]+$/) exit 1
+			print via, dev
+		}'
+}
+
+helper_rules() {
+	local rules
+	rules="$(ip -4 rule show fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE")" || return $?
+	printf '%s\n' "$rules" | awk -v mark="$MWAN3HELPER_MARK" '
+		NF == 7 && $1 ~ /^[0-9]+:$/ && $2=="from" && $3=="all" &&
+		$4=="fwmark" && $5==mark && $6=="lookup" { sub(/:$/, "", $1); print $1 }'
+}
+
+# Match the usual IPv4 auto-order (just before the first positive
+# priority), but know the exact preference even if post-add reads fail.
+next_rule_pref() {
+	local rules
+	rules="$(ip -4 rule show)" || return $?
+	printf '%s\n' "$rules" | awk '
+		$1 ~ /^[0-9]+:$/ && $1+0 > 0 { p=$1+0; exit }
+		END { if (p <= 1) exit 1; printf "%.0f\n", p-1 }'
+}
+
+detach_rules() {
+	local prefs pref
+	prefs="$(helper_rules)" || return $?
+	for pref in $prefs; do
+		ip -4 rule del pref "$pref" fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE" || return $?
+	done
+	prefs="$(helper_rules)" || return $?
+	[ -z "$prefs" ]
+}
+
+delete_default() {
+	ip -4 route del default via "$1" dev "$2" proto static table "$MWAN3HELPER_TABLE"
+}
+
+restore_default() {
+	local before="$1" attempted="$2" current
+	current="$(helper_route)" || return $?
+	[ "$current" != "$before" ] || return 0
+	if [ "$current" != "$attempted" ]; then
+		route_changed=1
+		mwan3helper_log "phase=rollback_route result=skipped reason=route_changed"
+		# A late writer won between invocations. Do not undo the skip
+		# by immediately starting a new replace over its live route.
+		[ "$recovering" != recover ] || [ -z "$current" ] || return 1
+		return 0
+	fi
+	if [ -n "$before" ]; then
+		ip -4 route replace default via "${before% *}" dev "${before#* }" proto static table "$MWAN3HELPER_TABLE" || return $?
+	else
+		delete_default "${attempted% *}" "${attempted#* }" || return $?
+	fi
+	current="$(helper_route)" || return $?
+	[ "$current" = "$before" ]
+}
+
+# Write the baseline before route replacement. Never source state.
+# The procd service lock serializes read, recovery and the next transaction.
+save_pending() {
+	local file="$MWAN3HELPER_PENDING"
+	(umask 077; printf 'v1|%s|%s|%s|%s|%s|end\n' "$1" "$2" "$3" "$4" "$5" > "$file.next") &&
+		mv -f "$file.next" "$file"
+}
+
+# A read-only runtime directory would strand an old swap token. Check
+# creation, replacement and removal before any route or backup can change.
+check_journal() {
+	local probe="$MWAN3HELPER_PENDING.check"
+	(umask 077; printf '%s\n' check > "$probe.next") &&
+		mv -f "$probe.next" "$probe" && rm -f "$probe" && return 0
+	mwan3helper_log "phase=journal result=failed rc=$?"
+	return 1
+}
+
+recover_committed() {
+	local rc
+	retire_cn "$1" && rm -f "$MWAN3HELPER_PENDING" || {
+		rc=$?
+		mwan3helper_log "phase=recover result=retry reason=committed_cleanup rc=$rc"
+		return "$rc"
+	}
+	mwan3helper_log "phase=recover result=committed"
+}
+
+recover_pending() {
+	local version before attempted pref undo token end rc live matched
+	[ -e "$MWAN3HELPER_PENDING" ] || return 0
+	if ! IFS='|' read -r version before attempted pref undo token end < "$MWAN3HELPER_PENDING" ||
+	   [ "$version" != v1 ] || [ "$end" != end ]; then
+		mwan3helper_log "phase=recover result=failed reason=unreadable"
+		return 1
+	fi
+	if ! printf '%s\n' "$pref" | grep -Eq '^((verify-)?[0-9]+)?$' ||
+	   ! printf '%s\n' "$undo" | grep -Eq '^(m3h_cn_[0-9]+)?$' ||
+	   ! printf '%s\n' "$attempted" | grep -Eq '^[0-9.]+ [a-zA-Z0-9_.:-]+$' ||
+	   ! printf '%s\n' "$before" | grep -Eq '^([0-9.]+ [a-zA-Z0-9_.:-]+)?$'; then
+		mwan3helper_log "phase=recover result=failed reason=invalid_record"
+		return 1
+	fi
+	if [ "$token" = committed ]; then
+		[ "$before" = "$attempted" ] && [ -z "$pref" ] || return 1
+		recover_committed "$undo"
+		return $?
+	fi
+	if [ -n "$token" ]; then
+		printf '%s\n' "$token" | grep -Eq '^m3h-[a-f0-9-]{32,36}$' || return 1
+		live="$(iptables -t mangle -S)" || {
+			rc=$?
+			mwan3helper_log "phase=recover result=failed reason=commit_read rc=$rc"
+			return "$rc"
+		}
+		matched="$(printf '%s\n' "$live" | awk -v token="$token" '
+			$1 == "-A" && $2 == "mwan3helper" {
+				for (i=3; i<NF; i++) if ($i == "--comment") {
+					gsub(/"/, "", $(i+1))
+					if ($(i+1) == token) found=1
+				}
+			}
+			END {print found+0}')" || return 1
+		if [ "$matched" = 1 ]; then
+			# Preserve what was just observed before retiring the snapshot.
+			save_pending "$attempted" "$attempted" "" "$undo" committed || {
+				mwan3helper_log "phase=journal result=retry reason=commit_checkpoint"
+				return 1
+			}
+			recover_committed "$undo"
+			return $?
+		fi
+	fi
+	mwan3helper_log "phase=recover result=started"
+	rollback_routing "$before" "$attempted" "$pref" "$undo" recover || {
+		rc=$?
+		mwan3helper_log "phase=recover result=failed rc=$rc"
+		return "$rc"
+	}
+	mwan3helper_log "phase=recover result=ok"
+}
+
+# Check existence even when destroy fails. A retry may find the stage
+# already gone. Listing failure must keep the recovery record.
+destroy_set() {
+	local names
+	names="$(ipset list -n)" || return $?
+	printf '%s\n' "$names" | grep -Fxq -- "$1" || return 0
+	ipset destroy "$1"
+}
+
+retire_cn() {
+	[ -n "$1" ] || return 0
+	destroy_set "$1" && rm -f "$MWAN3HELPER_PENDING.cn" "$MWAN3HELPER_PENDING.cn.next"
+}
+
+# Save the old contents separately. The swap changes both set names, so
+# the staging set itself cannot tell whether a stopped process swapped.
+snapshot_cn() {
+	local snapshot="$MWAN3HELPER_PENDING.cn" names
+	names="$(ipset list -n)" || return $?
+	(
+		umask 077
+		if printf '%s\n' "$names" | grep -Fxq cn; then
+			ipset save cn > "$snapshot.next" || exit $?
+			grep -q '^create cn hash:net ' "$snapshot.next" || exit 1
+		else
+			printf 'absent\n' > "$snapshot.next" || exit $?
+		fi
+		mv -f "$snapshot.next" "$snapshot"
+	)
+}
+
+restore_cn() {
+	local stage="$1" snapshot="$MWAN3HELPER_PENDING.cn" first names
+	# If snapshot publication did not finish, cn has not changed.
+	if [ -f "$snapshot" ]; then
+		IFS= read -r first < "$snapshot" || return $?
+		case "$first" in
+			absent) destroy_set cn || return $? ;;
+			"create cn hash:net "*)
+				destroy_set "$stage" || return $?
+				sed -e "s/^create cn /create $stage /" -e "s/^add cn /add $stage /" \
+					"$snapshot" > "$snapshot.next" || return $?
+				ipset restore < "$snapshot.next" || return $?
+				names="$(ipset list -n)" || return $?
+				if printf '%s\n' "$names" | grep -Fxq cn; then
+					ipset swap "$stage" cn || return $?
+				else
+					ipset rename "$stage" cn || return $?
+				fi ;;
+			*) return 1 ;;
+		esac
+	fi
+	destroy_set "$stage"
+}
+
+# One exact delete is possible immediately after a successful add, even
+# when listing is down. Once acknowledged, never repeat that delete.
+rollback_rule() {
+	local pref="${added#verify-}" prefs rc item found=0
+	if [ "$added" = "$pref" ]; then
+		if [ "$recovering" = recover ]; then
+			prefs="$(helper_rules)" || return $?
+			for item in $prefs; do [ "$item" != "$pref" ] || found=1; done
+			[ "$found" = 1 ] || return 0
+		fi
+		if ip -4 rule del pref "$pref" fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE"; then
+			added="verify-$pref"
+		else
+			rc=$?
+			mwan3helper_log "phase=rollback_rule result=unconfirmed pref=$pref rc=$rc"
+		fi
+	fi
+	prefs="$(helper_rules)" || return $?
+	for item in $prefs; do
+		[ "$item" != "$pref" ] || return 1
+	done
+	return 0
+}
+
+rollback_routing() {
+	local before="$1" attempted="$2" added="$3" undo="$4" attempt=0 rc route_changed=0 recovering="$5" retired="" rule_checkpoint=0
+	while [ "$attempt" -lt 2 ]; do
+		attempt=$((attempt + 1))
+		rc=0
+		if [ -n "$undo" ]; then
+			if restore_cn "$undo"; then
+				retired="$undo"
+				undo=""
+			else
+				rc=$?
+				mwan3helper_log "phase=rollback_cn result=failed rc=$rc"
+			fi
+		fi
+		if [ -n "$added" ]; then
+			if rollback_rule; then
+				added=""
+				rule_checkpoint=1
+			else
+				rc=$?
+				mwan3helper_log "phase=rollback_rule result=failed rc=$rc"
+			fi
+		fi
+		if [ "$rule_checkpoint" = 1 ]; then
+			# Retire the exact rule before a failing route rollback leaves
+			# another invocation to recover. Retain the cn snapshot until
+			# its compensation and all other undo steps finish.
+			if save_pending "$before" "$attempted" "" "${undo:-$retired}"; then
+				rule_checkpoint=0
+			else
+				mwan3helper_log "phase=journal result=failed reason=rule_checkpoint"
+			fi
+		fi
+		restore_default "$before" "$attempted" || rc=$?
+		if [ "$rc" = 0 ]; then
+			retire_cn "$retired" || return $?
+			if [ -e "$MWAN3HELPER_PENDING" ]; then
+				rm -f "$MWAN3HELPER_PENDING" || {
+					mwan3helper_log "phase=recover result=failed reason=unlink"
+					return 1
+				}
+			fi
+			if [ "$route_changed" = 1 ]; then
+				mwan3helper_log "phase=rollback result=partial reason=route_changed attempt=$attempt"
+			else
+				mwan3helper_log "phase=rollback result=ok attempt=$attempt"
+			fi
+			return 0
+		fi
+		mwan3helper_log "phase=rollback result=failed attempt=$attempt rc=$rc"
+	done
+	# Preserve the original journal rules and snapshot on failed recovery.
+	# If the exact delete was acknowledged, checkpoint verification only.
+	if [ "$added" != "${added#verify-}" ]; then
+		save_pending "$before" "$attempted" "$added" "${undo:-$retired}" || \
+			mwan3helper_log "phase=journal result=failed reason=rollback_checkpoint"
+	fi
+	mwan3helper_log "phase=rollback result=pending rc=$rc"
+	return "$rc"
+}
+
+populate_new_cn() {
+	local entries
+	# Check the producer separately. ipset accepts an empty restore stream.
+	entries="$(sed "s/^/add $2 /" "$1")" || return $?
+	[ -n "$entries" ] || return 1
+	printf '%s\n' "$entries" | ipset -exist restore
+}
+
+prepare_cn() {
+	local stage="$2"
+	snapshot_cn || return $?
+	ipset create "$stage" hash:net && populate_new_cn "$1" "$stage" || return $?
+	if [ "$(head -n 1 "$MWAN3HELPER_PENDING.cn")" = absent ]; then
+		ipset rename "$stage" cn || return $?
+	else
+		ipset swap "$stage" cn || return $?
+	fi
+	mwan3helper_log "phase=cn_publish result=ready"
+}
+
+mwan3helper_start() {
+	local dns dev dnsen mode dnsserver rules rc before commit_id added="" cn_undo="" confirmed
 	local mwan3_dir="${MWAN3HELPER_DIR:-/etc/mwan3helper}"
 	local dnsmasq_conf="${MWAN3HELPER_DNSMASQ_CONF:-/tmp/dnsmasq.d/dnsmasq-mwan3.conf}"
 	local dnsmasq_dir="${MWAN3HELPER_DNSMASQ_DIR:-/tmp/etc/dnsmasq-mwan3.d}"
 	local firewall_user="${MWAN3HELPER_FIREWALL_USER:-/etc/firewall.user}"
 	local dnsmasq_init="${MWAN3HELPER_DNSMASQ_INIT:-/etc/init.d/dnsmasq}"
 
-	en="$(uci -q get mwan3helper.config.enabled 2>/dev/null)"
-	[ "${en:-0}" = "1" ] || return 0
+	config_get dns config dns
+	config_get dev config dev
+	config_get mode config mode
+	config_get dnsen config dnsen
+	config_get dnsserver config dnsserver
+	mwan3helper_log "phase=start result=started"
+	check_journal || return $?
+	recover_pending || return $?
+	case "$dns" in
+		''|*[!0-9.]*) mwan3helper_log "phase=config result=failed rc=1"; return 1 ;;
+	esac
+	if [ -z "$dev" ] || ! printf '%s\n' "$dev" | grep -Eq '^[a-zA-Z0-9_.:-]+$'; then
+		mwan3helper_log "phase=config result=failed rc=1"
+		return 1
+	fi
+	before="$(helper_route)" || {
+		rc=$?
+		mwan3helper_log "phase=route_read result=failed rc=$rc"
+		return "$rc"
+	}
+	rules="$(helper_rules)" || {
+		rc=$?
+		mwan3helper_log "phase=rule_read result=failed rc=$rc"
+		return "$rc"
+	}
+	if [ -z "$rules" ]; then
+		added="$(next_rule_pref)" || {
+			rc=$?
+			mwan3helper_log "phase=rule_pref result=failed rc=$rc"
+			return "$rc"
+		}
+	fi
+	commit_id="$(new_commit_id)" && printf '%s\n' "$commit_id" | grep -Eq '^m3h-[a-f0-9-]{32,36}$' || {
+		mwan3helper_log "phase=journal result=failed reason=commit_id"
+		return 1
+	}
+	save_pending "$before" "$dns $dev" "$added" "" "$commit_id" || {
+		rc=$?
+		mwan3helper_log "phase=journal result=failed reason=baseline rc=$rc"
+		return "$rc"
+	}
+	ip -4 route replace default via "$dns" dev "$dev" proto static table "$MWAN3HELPER_TABLE" || {
+		rc=$?
+		mwan3helper_log "phase=route_replace result=failed rc=$rc"
+		rm -f "$MWAN3HELPER_PENDING" || mwan3helper_log "phase=journal result=failed reason=route_unlink"
+		return "$rc"
+	}
+	if [ -z "$rules" ]; then
+		ip -4 rule add pref "$added" fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE" || {
+			rc=$?
+			mwan3helper_log "phase=rule_add result=failed rc=$rc"
+			rollback_routing "$before" "$dns $dev" "$added" "" recover
+			return "$rc"
+		}
+		confirmed="$(helper_rules)" || confirmed="$(helper_rules)" || confirmed=""
+		if ! printf '%s\n' "$confirmed" | grep -qx "$added"; then
+			mwan3helper_log "phase=rule_verify result=failed pref=$added"
+			rollback_routing "$before" "$dns $dev" "$added"
+			return 1
+		fi
+	fi
+	mwan3helper_log "phase=route_ready result=ok"
 
-	"$mwan3_dir/genipset.sh" cn "$mwan3_dir/all_cn.txt"
+	# Keep the previous cn contents available for compensation. The other
+	# feeds and DNS stay untouched until MARK has committed.
+	rc=0
+	ipset -exist create gfwlist hash:net || rc=$?
+	if [ "$rc" = 0 ]; then
+		# Record the prospective set before creating or mutating it.
+		if save_pending "$before" "$dns $dev" "$added" "m3h_cn_$$" "$commit_id"; then
+			cn_undo="m3h_cn_$$"
+			prepare_cn "$mwan3_dir/all_cn.txt" "$cn_undo" || rc=$?
+		else
+			rc=$?
+			mwan3helper_log "phase=journal result=failed reason=before_cn rc=$rc"
+		fi
+	fi
+	if [ "$rc" != 0 ]; then
+		mwan3helper_log "phase=mark_sets result=failed rc=$rc"
+	else
+		publish_marks enable "$mode" "$dns" || rc=$?
+	fi
+	if [ "$rc" != 0 ]; then
+		recover_pending
+		return "$rc"
+	fi
+	# The kernel token can disappear on a later firewall reload. Record
+	# the successful MARK receipt before attempting any fallible cleanup.
+	save_pending "$dns $dev" "$dns $dev" "" "$cn_undo" committed || {
+		mwan3helper_log "phase=journal result=failed reason=commit_checkpoint"
+		return 1
+	}
+	retire_cn "$cn_undo" || {
+		rc=$?
+		mwan3helper_log "phase=cn_cleanup result=retry rc=$rc"
+		return "$rc"
+	}
+	rm -f "$MWAN3HELPER_PENDING" ||
+		mwan3helper_log "phase=journal result=retry reason=commit_unlink"
+	ip rule del fwmark 200 table 200 2>/dev/null || true
+	cleanup_iptables_rules "$dns"
+
 	"$mwan3_dir/genipset.sh" ct "$mwan3_dir/chinatelecom.txt"
 	"$mwan3_dir/genipset.sh" cnc "$mwan3_dir/unicom_cnc.txt"
 	"$mwan3_dir/genipset.sh" cmcc "$mwan3_dir/cmcc.txt"
@@ -52,14 +535,7 @@ start_service() {
 	"$mwan3_dir/genipset.sh" gwbn "$mwan3_dir/gwbn.txt"
 	"$mwan3_dir/genipset.sh" othernet "$mwan3_dir/othernet.txt"
 
-	dns="$(uci -q get mwan3helper.config.dns 2>/dev/null)"
-	dev="$(uci -q get mwan3helper.config.dev 2>/dev/null)"
-	dnsen="$(uci -q get mwan3helper.config.dnsen 2>/dev/null)"
-	mode="$(uci -q get mwan3helper.config.mode 2>/dev/null)"
-	dnsserver="$(uci -q get mwan3helper.config.dnsserver 2>/dev/null)"
-
 	mkdir -p "$dnsmasq_dir" "$(dirname "$dnsmasq_conf")"
-	ipset -N gfwlist hash:net 2>/dev/null || true
 	if [ "${dnsen:-0}" = "1" ]; then
 		awk '!/^$/&&!/^#/{printf("ipset=/.%s/gfwlist\n",$0)}' "$mwan3_dir/gfw.txt" > "$dnsmasq_dir/mwan3_gfwlist.conf"
 		if [ -n "$dnsserver" ]; then
@@ -74,24 +550,6 @@ EOF
 		"$dnsmasq_init" restart
 	fi
 
-	ip route del default table "$MWAN3HELPER_TABLE" 2>/dev/null || true
-	if [ -n "$dns" ] && [ -n "$dev" ]; then
-		ip route add default via "$dns" dev "$dev" table "$MWAN3HELPER_TABLE"
-	fi
-	while ip rule del fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE" 2>/dev/null; do :; done
-	# Clean only the legacy fwmark 200 entry; never delete eqos-wan rules on table 200.
-	ip rule del fwmark 200 table 200 2>/dev/null || true
-	ip rule add fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE"
-
-	cleanup_iptables_rules "$dns"
-	if [ "${mode:-1}" = "0" ]; then
-		iptables -t mangle -A PREROUTING -i br-lan -j MARK --set-xmark "$MWAN3HELPER_MARK"
-		iptables -t mangle -A PREROUTING -i br-lan -m set --match-set cn dst -j MARK --set-xmark "$MWAN3HELPER_CLEAR_MARK"
-	fi
-	iptables -t mangle -A PREROUTING -i br-lan -m set --match-set gfwlist dst -j MARK --set-xmark "$MWAN3HELPER_MARK"
-	if [ -n "$dns" ]; then
-		iptables -t mangle -A PREROUTING -s "$dns" -j MARK --set-xmark "$MWAN3HELPER_CLEAR_MARK"
-	fi
 	if [ -f "$firewall_user" ]; then
 		sed -i '/\/etc\/init.d\/mwan3helper start/d' "$firewall_user"
 	fi
@@ -104,12 +562,29 @@ EOF
 	ipset add gfwlist 149.154.164.0/22 2>/dev/null || true
 }
 
-stop_service() {
-	local dns had_dns_conf=0
+start_service() {
+	MWAN3HELPER_START_RC=0
+	if [ "$helper_restarting" != 1 ]; then
+		read_helper_config || MWAN3HELPER_START_RC=$?
+	fi
+	if [ "$MWAN3HELPER_START_RC" = 0 ] && [ "$helper_enabled" = 1 ]; then
+		mwan3helper_start || MWAN3HELPER_START_RC=$?
+	fi
+	return "$MWAN3HELPER_START_RC"
+}
+
+# rc.common returns this hook's status after closing the procd request.
+service_started() {
+	return "${MWAN3HELPER_START_RC:-1}"
+}
+
+mwan3helper_stop() {
+	local dns had_dns_conf=0 current rc=0
 	local dnsmasq_conf="${MWAN3HELPER_DNSMASQ_CONF:-/tmp/dnsmasq.d/dnsmasq-mwan3.conf}"
 	local firewall_user="${MWAN3HELPER_FIREWALL_USER:-/etc/firewall.user}"
 	local dnsmasq_init="${MWAN3HELPER_DNSMASQ_INIT:-/etc/init.d/dnsmasq}"
 
+	publish_marks disable || return $?
 	if [ -f "$dnsmasq_conf" ]; then
 		had_dns_conf=1
 		rm -f "$dnsmasq_conf"
@@ -118,9 +593,25 @@ stop_service() {
 		"$dnsmasq_init" restart
 	fi
 
-	dns="$(uci -q get mwan3helper.config.dns 2>/dev/null)"
-	ip route del default table "$MWAN3HELPER_TABLE" 2>/dev/null || true
-	while ip rule del fwmark "$MWAN3HELPER_MARK" table "$MWAN3HELPER_TABLE" 2>/dev/null; do :; done
+	if [ -n "$helper_enabled" ]; then
+		config_get dns config dns
+	else
+		dns="$(uci -q get mwan3helper.config.dns 2>/dev/null)"
+	fi
+	current="$(helper_route)" || rc=$?
+	if [ "$rc" = 0 ] && [ -n "$current" ]; then
+		delete_default "${current% *}" "${current#* }" || rc=$?
+		if [ "$rc" = 0 ]; then
+			current="$(helper_route)" || rc=$?
+			[ -z "$current" ] || rc=1
+		fi
+	fi
+	detach_rules || rc=$?
+	if [ "$rc" != 0 ]; then
+		mwan3helper_log "phase=detach result=failed rc=$rc"
+		return "$rc"
+	fi
+	mwan3helper_log "phase=detach result=ok"
 	ip rule del fwmark 200 table 200 2>/dev/null || true
 	cleanup_iptables_rules "$dns"
 	if [ -f "$firewall_user" ]; then
@@ -128,9 +619,34 @@ stop_service() {
 	fi
 }
 
+stop_service() {
+	MWAN3HELPER_STOP_RC=0
+	mwan3helper_stop || MWAN3HELPER_STOP_RC=$?
+	return "$MWAN3HELPER_STOP_RC"
+}
+
+service_stopped() {
+	return "${MWAN3HELPER_STOP_RC:-1}"
+}
+
+# rc.common's default restart discards stop errors. Keep the same UCI
+# snapshot for both halves while holding the normal procd service lock.
+restart() {
+	local helper_restarting=1 helper_enabled
+	procd_lock
+	read_helper_config || return $?
+	stop "$@" || return $?
+	start "$@"
+}
+
 reload_service() {
-	stop
-	start
+	local helper_enabled
+	read_helper_config || return $?
+	if [ "$helper_enabled" = 1 ]; then
+		mwan3helper_start
+	else
+		stop_service
+	fi
 }
 
 service_triggers() {

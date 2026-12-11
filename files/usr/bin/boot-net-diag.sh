@@ -182,18 +182,25 @@ ssr_proxy_output_active() {
 }
 
 persist_tail() {
-	local src="$1"
-	local dst="$2"
-	local tmp="${dst}.tmp.$$"
-	local size
-	# Keep up to 48KB on clean line boundaries to avoid flash bloat or mid-line truncation
-	size="$(wc -c < "$src" 2>/dev/null || echo 0)"
-	if [ "$size" -le 49152 ]; then
-		cp -f "$src" "$tmp" 2>/dev/null
+	local src="$1" dst="$2" tmp="$2.tmp.$$" size phase
+	# Bound the copy even if a writer appends between wc and tail.
+	if ! size="$(wc -c < "$src")"; then
+		phase=size
+	elif ! tail -c 49152 "$src" > "$tmp"; then
+		phase=copy
+	elif [ "$size" -gt 49152 ] && ! sed '1d' "$tmp" > "$tmp.lines"; then
+		phase=trim
+	elif [ "$size" -gt 49152 ] && [ -s "$tmp.lines" ] && ! mv -f "$tmp.lines" "$tmp"; then
+		phase=trim
+	elif ! mv -f "$tmp" "$dst"; then
+		phase=publish
 	else
-		{ tail -c 49152 "$src" 2>/dev/null | sed '1d' > "$tmp" && [ -s "$tmp" ]; } ||
-			tail -n 500 "$src" > "$tmp" 2>/dev/null
-	fi && mv -f "$tmp" "$dst" 2>/dev/null || rm -f "$tmp"
+		rm -f "$tmp.lines"
+		return 0
+	fi
+	rm -f "$tmp" "$tmp.lines"
+	logger -t boot-net-diag "persist failed op=$$ phase=$phase"
+	return 1
 }
 
 check_and_self_heal() {
@@ -205,12 +212,15 @@ check_and_self_heal() {
 		wan_ok=1
 	fi
 
-	if [ "$mosdns_en" = "1" ] && ! mosdns_dns_ready; then
+	if [ -e /var/run/mosdns.redirect.pending ] || { [ "$mosdns_en" = "1" ] && ! mosdns_dns_ready; }; then
 		mosdns_ok=0
 	fi
 
 	if [ -n "$global_srv" ] && [ "$global_srv" != "nil" ] && [ "$wan_ok" -eq 1 ]; then
-		if ! iptables -w 5 -t nat -S PREROUTING 2>/dev/null | grep -q "SS_SPEC_WAN_AC"; then
+		local rules
+		if ! rules="$(iptables -w 5 -t nat -S PREROUTING 2>/dev/null)"; then
+			log_to "$DIAG_LOG" "[boot-watch] PREROUTING query failed, skipping SSR recovery"
+		elif ! printf '%s\n' "$rules" | grep -q "SS_SPEC_WAN_AC"; then
 			ssr_ok=0
 		elif ssr_proxy_output_active && [ -x /usr/bin/ssr-check ]; then
 			if ! /usr/bin/ssr-check www.google.com 80 5 1 >/dev/null 2>&1; then
@@ -232,7 +242,7 @@ check_and_self_heal() {
 		if [ "$mosdns_ok" -eq 0 ]; then
 			mosdns_recover 9>&- || log_to "$DIAG_LOG" "[boot-watch] MosDNS recovery failed"
 			wait_i=0
-			while [ "$wait_i" -lt 5 ]; do
+			while [ "$mosdns_en" = 1 ] && [ "$wait_i" -lt 5 ]; do
 				mosdns_dns_ready && break
 				wait_i=$((wait_i + 1))
 				sleep 1
@@ -255,19 +265,25 @@ boot_watch() {
 		return 0
 	}
 	log_to "$DIAG_LOG" "[boot-watch] started (will capture +15s, +45s, +90s snapshots)"
-	sleep 15
-	collect_snapshot "boot+15s" "$DIAG_LOG"
-
-	sleep 30
-	collect_snapshot "boot+45s" "$DIAG_LOG"
-	check_and_self_heal
-
-	sleep 45
-	collect_snapshot "boot+90s" "$DIAG_LOG"
-	check_and_self_heal
+	local start now offset wait_s late rc=0
+	start="$(uptime_str)"
+	start="${start%%.*}"
+	for offset in 15 45 90; do
+		now="$(uptime_str)"
+		wait_s=$((start + offset - ${now%%.*}))
+		if [ "$wait_s" -gt 0 ]; then
+			sleep "$wait_s"
+		else
+			late=$((-wait_s))
+			log_to "$DIAG_LOG" "[boot-watch] target=+$offset late_s=$late"
+		fi
+		collect_snapshot "boot+${offset}s" "$DIAG_LOG"
+		[ "$offset" = 15 ] || check_and_self_heal
+	done
 	log_to "$DIAG_LOG" "[boot-watch] complete, persisting snapshot to $PERSIST_LOG"
-	persist_tail "$DIAG_LOG" "$PERSIST_LOG"
+	persist_tail "$DIAG_LOG" "$PERSIST_LOG" || rc=$?
 	exec 9>&-
+	return "$rc"
 }
 
 dump_report() {

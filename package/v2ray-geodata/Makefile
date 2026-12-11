@@ -7,10 +7,12 @@
 include $(TOPDIR)/rules.mk
 
 PKG_NAME:=v2ray-geodata
-PKG_VERSION:=$(shell date "+%Y.%m.%d")
+GEOIP_VERSION:=202612111518
+GEOSITE_VERSION:=202612112204
+PKG_VERSION:=$(GEOSITE_VERSION)
 PKG_RELEASE:=1
 
-PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)
+PKG_BUILD_DIR:=$(BUILD_DIR)/$(PKG_NAME)-$(GEOIP_VERSION)-$(GEOSITE_VERSION)
 
 PKG_MAINTAINER:=sbwml <admin@cooluc.com>
 
@@ -36,23 +38,36 @@ define Package/v2ray-geosite
   LICENSE:=GPL-3.0
 endef
 
-GEOIP_URL:=https://github.com/Loyalsoldier/geoip/releases/latest/download/geoip-only-cn-private.dat
-GEOSITE_URL:=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download/geosite.dat
+# Keep both assets in the OpenWrt download cache. Updating a tag also
+# requires updating the corresponding independently verified SHA-256.
+GEOIP_FILE:=geoip-only-cn-private-$(GEOIP_VERSION).dat
+GEOSITE_FILE:=geosite-$(GEOSITE_VERSION).dat
+GEOIP_HASH:=e0c0f181e5ecea6e9d8cdf35ed555d30ee0da1d80502e5ee69c89c814d5b9da5
+GEOSITE_HASH:=593c8b7bc379ca8eebf068fb5b2abebe18a5e5e5283ab118e1a077e77d05f6b0
+
+define Download/geoip
+  FILE:=$(GEOIP_FILE)
+  URL:=https://github.com/Loyalsoldier/geoip/releases/download/$(GEOIP_VERSION)
+  URL_FILE:=geoip-only-cn-private.dat
+  HASH:=$(GEOIP_HASH)
+endef
+$(eval $(call Download,geoip))
+
+define Download/geosite
+  FILE:=$(GEOSITE_FILE)
+  URL:=https://github.com/Loyalsoldier/v2ray-rules-dat/releases/download/$(GEOSITE_VERSION)
+  URL_FILE:=geosite.dat
+  HASH:=$(GEOSITE_HASH)
+endef
+$(eval $(call Download,geosite))
+
+define Build/Prepare
+	$(CP) $(DL_DIR)/$(GEOIP_FILE) $(PKG_BUILD_DIR)/geoip.dat
+	$(CP) $(DL_DIR)/$(GEOSITE_FILE) $(PKG_BUILD_DIR)/geosite.dat
+	cd $(PKG_BUILD_DIR) && printf '%s  %s\n' $(GEOIP_HASH) geoip.dat $(GEOSITE_HASH) geosite.dat | sha256sum -c -
+endef
 
 define Build/Compile
-	( \
-		cd $(PKG_BUILD_DIR) && \
-		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOIP_URL) -o geoip.dat --progress-bar && \
-		curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOIP_URL).sha256sum -o geoip.dat.sha256sum && \
-		grep -qE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum && \
-		! grep -qE '^[0-9a-fA-F]{65}' geoip.dat.sha256sum && \
-		printf '%s  geoip.dat\n' "`grep -oE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum | head -n1`" | sha256sum -c - && \
-		curl -fL --retry 3 --connect-timeout 15 -m 120 $(GEOSITE_URL) -o geosite.dat --progress-bar && \
-		curl -fsL --retry 3 --connect-timeout 15 -m 30 $(GEOSITE_URL).sha256sum -o geosite.dat.sha256sum && \
-		grep -qE '^[0-9a-fA-F]{64}' geosite.dat.sha256sum && \
-		! grep -qE '^[0-9a-fA-F]{65}' geosite.dat.sha256sum && \
-		printf '%s  geosite.dat\n' "`grep -oE '^[0-9a-fA-F]{64}' geosite.dat.sha256sum | head -n1`" | sha256sum -c - ; \
-	)
 endef
 
 define Package/v2ray-geoip/install

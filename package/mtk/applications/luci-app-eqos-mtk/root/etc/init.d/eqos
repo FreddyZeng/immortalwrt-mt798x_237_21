@@ -51,7 +51,7 @@ log_boot_diag() {
 	local up
 	up=$(awk '{print $1}' /proc/uptime 2>/dev/null || echo "0")
 	mkdir -p /var/log 2>/dev/null
-	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][eqos-init] $*" >> "$BOOT_DIAG_LOG" 2>/dev/null
+	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+${up}s][eqos-init] $*" >> "$BOOT_DIAG_LOG" 2>/dev/null || true
 }
 
 parse_device() {
@@ -117,7 +117,40 @@ eqos_cleanup_temp_files() {
 		"$EQOS_STATE/foe-prefixes" "$EQOS_STATE/foe-batch" \
 		"$EQOS_STATE/foe-macs" "$EQOS_STATE/foe-mac-batch" \
 		"$EQOS_STATE/dhcp-leases" "$EQOS_STATE/dhcp-pairs" \
-		"$EQOS_STATE/wan-next" "$EQOS_STATE/wan-devs-next"
+		"$EQOS_STATE/wan-next" "$EQOS_STATE/wan-devs-next" "$EQOS_STATE/game-udp-ports"
+}
+
+# Read to EOF before interpreting the marker. A short read must never
+# turn a pending stop into permission for DHCP to reinstall.
+stop_intent_locked() {
+	local marker="$EQOS_STATE/installing" intent rc
+	[ -e "$marker" ] || return 1
+	if [ -f "$marker" ] && intent="$(cat "$marker")"; then
+		case "$intent" in
+			stop) return 0 ;;
+			apply|"") return 1 ;;
+		esac
+		rc=2
+	else
+		rc=$?
+	fi
+	log_debug "policy_stop op=$$ phase=read_intent result=failed rc=$rc"
+	return 2
+}
+
+# Publish the stop decision with one rename under fd 8. While it exists,
+# even a leftover reapply from a previous attempt must never authorize start.
+request_stop_locked() {
+	local marker="$EQOS_STATE/installing"
+	if [ "$1" = disabled ] || [ -f "$marker" ] || [ -f "$EQOS_STATE/reapply" ] ||
+	   [ -f "$EQOS_STATE/active" ] || [ -f "$EQOS_STATE/clients" ] ||
+	   [ -f "$EQOS_TC_STATE" ] || [ -s "$EQOS_STATE/wan-routes" ]; then
+		if ! { echo stop > "$marker.next" && mv -f "$marker.next" "$marker"; }; then
+			log_debug "policy_stop op=$$ phase=save_intent result=failed"
+			return 1
+		fi
+	fi
+	stop_locked
 }
 
 stop_locked() {
@@ -137,8 +170,9 @@ stop_locked() {
 		ebtables -t nat -F eqos_dhcp 2>/dev/null || true
 		ebtables -t nat -F eqos_vip 2>/dev/null || true
 	fi
-	rm -f "$EQOS_STATE/active" "$EQOS_STATE/wan-devs"
+	rm -f "$EQOS_STATE/active" "$EQOS_STATE/wan-devs" || rc=1
 	eqos stop || rc=1
+	eqos_publish_game_udp_ports "443 80" optional || rc=1
 	eqos_clear_vip_macs
 	eqos_prepare_ipv4_policy /dev/null && eqos_publish_ipv4_policy || return 1
 	if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ "$wan_policy_changed" = 1 ]; then
@@ -151,7 +185,17 @@ stop_locked() {
 		eqos_rebind_ipv4 "$affected" || return 1
 	fi
 	[ "$rc" = 0 ] || { eqos_cleanup_temp_files; return "$rc"; }
-	rm -f "$EQOS_STATE/installing" "$EQOS_STATE/clients" "$EQOS_STATE/dhcp-applied"
+	# A stop remains retryable until every older install request is gone.
+	if stop_intent_locked; then
+		rm -f "$EQOS_STATE/reapply" || {
+			log_debug "policy_stop op=$$ phase=cancel_retry result=failed"
+			return 1
+		}
+	elif [ "$?" != 1 ]; then
+		return 1
+	fi
+	rm -f "$EQOS_STATE/clients" "$EQOS_STATE/dhcp-applied" || return 1
+	rm -f "$EQOS_STATE/installing" || return 1
 	eqos_cleanup_temp_files
 	log_boot_diag "policy stopped"
 }
@@ -161,11 +205,11 @@ apply_locked() {
 	local clients="$EQOS_STATE/clients-next" device_error=0 tc_status="ok"
 	local ip dl up kind mac binding previous="$EQOS_STATE/clients"
 	local affected wan_policy_changed=0
-	config_load eqos
+	config_load eqos || return 1
 	config_get_bool enabled config enabled 0
 	if [ "$enabled" != 1 ]; then
-		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ] || [ -f "$EQOS_TC_STATE" ] || ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1 || eqos_tc_has_orphan_root; then
-			stop_locked
+		if [ -f "$EQOS_STATE/active" ] || [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ] || [ -f "$EQOS_TC_STATE" ] || ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1 || eqos_tc_has_orphan_qdisc; then
+			request_stop_locked disabled
 		fi
 		return $?
 	fi
@@ -181,9 +225,11 @@ apply_locked() {
 	else
 		config_get game_udp_exclude_ports config game_udp_exclude_ports "443 80"
 	fi
-	case "$(printf '%s' "$game_udp_exclude_ports" | sed 's/^[ 	]*//; s/[ 	]*$//' | tr 'A-Z' 'a-z')" in
-		none) game_udp_exclude_ports="" ;;
-	esac
+	game_udp_exclude_ports="$(printf '%s\n' "$game_udp_exclude_ports" | eqos_normalize_game_udp_ports)" || return 1
+	if [ "${#game_udp_exclude_ports}" -ge 4095 ]; then
+		log_debug "game_udp_policy op=$$ result=rejected reason=parameter_limit"
+		return 1
+	fi
 
 	download="$(printf '%s' "$download" | sed 's/^[ 	]*//; s/[ 	]*$//')"
 	upload="$(printf '%s' "$upload" | sed 's/^[ 	]*//; s/[ 	]*$//')"
@@ -225,7 +271,7 @@ apply_locked() {
 	eqos_prepare_ipv4_policy "$clients" || return 1
 	loadbalance "$interfaces" "$clients" || return 1
 	: > "$EQOS_STATE/installing" || return 1
-	rm -f "$EQOS_STATE/active"
+	rm -f "$EQOS_STATE/active" || return 1
 	eqos start "$download" "$upload" || return 1
 
 	if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
@@ -313,6 +359,7 @@ apply_locked() {
 		eqos add "$ip" "$dl" "$up" "$kind" "$mac" "$ipv6" || return 1
 	done < "$clients"
 
+	eqos_publish_game_udp_ports "$game_udp_exclude_ports" || return 1
 	eqos_ipv4_rules "$clients" "$smarthqos" 1 "$game_udp_exclude_ports" || return 1
 	eqos_wan_devs | sort > "$EQOS_STATE/wan-devs-next" || return 1
 	if [ ! -r "$EQOS_STATE/wan-devs" ] || ! cmp -s "$EQOS_STATE/wan-devs" "$EQOS_STATE/wan-devs-next"; then
@@ -344,44 +391,120 @@ apply_locked() {
 
 	mv -f "$clients" "$EQOS_STATE/clients" || return 1
 	echo "$smarthqos $ipv6" > "$EQOS_STATE/active" || return 1
-	rm -f "$EQOS_STATE/installing"
+	rm -f "$EQOS_STATE/installing" || return 1
 	eqos_cleanup_temp_files
 	log_boot_diag "policy applied (smarthqos=$smarthqos ipv6=$ipv6 lan_tc=$lan_tc_enabled tc_status=$tc_status)"
 }
 
-start_service() {
-	local rc
-	eqos_lock || return 1
-	apply_locked
-	rc=$?
-	if [ "$rc" != 0 ]; then
-		log_boot_diag "policy apply failed (rc=$rc)"
-		if [ -f "$EQOS_STATE/installing" ]; then
-			stop_locked || log_boot_diag "failed to detach partial policy; retry required"
+# Callers hold EQOS_LOCK while applying the policy and handling failures.
+apply_with_recovery_locked() {
+	local origin="$1" rc result rollback=not_needed
+
+	log_debug "policy_apply op=$$ origin=$origin result=started"
+	if [ -f "$EQOS_STATE/installing" ]; then
+		log_debug "policy_recovery op=$$ origin=$origin phase=pending_rollback result=started"
+		# Cleanup removes installing. Persist the new intent first so a failure
+		# before the next install (e.g. WAN preparation) can still be retried.
+		touch "$EQOS_STATE/reapply" || return 1
+		# An explicit start/reload can supersede an unfinished stop.
+		echo apply > "$EQOS_STATE/installing" || return 1
+		if stop_locked; then
+			log_debug "policy_recovery op=$$ origin=$origin phase=pending_rollback result=ok"
 		else
-			eqos_cleanup_temp_files
+			rc=$?
+			log_debug "policy_apply op=$$ origin=$origin result=failed rc=$rc rollback=failed"
+			log_boot_diag "policy pending rollback failed (op=$$ origin=$origin rc=$rc)"
+			return "$rc"
 		fi
 	fi
+	if apply_locked; then
+		rm -f "$EQOS_STATE/reapply" || return 1
+		result=inactive
+		[ ! -f "$EQOS_STATE/active" ] || result=applied
+		log_debug "policy_apply op=$$ origin=$origin result=$result"
+		return 0
+	else
+		rc=$?
+	fi
+
+	if stop_intent_locked; then
+		log_debug "policy_stop op=$$ origin=$origin result=pending rc=$rc"
+		return "$rc"
+	elif [ "$?" != 1 ]; then
+		return "$rc"
+	fi
+	if [ -f "$EQOS_STATE/installing" ]; then
+		if ! touch "$EQOS_STATE/reapply"; then
+			log_debug "policy_recovery op=$$ origin=$origin phase=save_retry result=failed"
+		fi
+		if stop_locked; then
+			rollback=ok
+		else
+			rollback=failed
+		fi
+	else
+		eqos_cleanup_temp_files
+	fi
+	if [ -f "$EQOS_STATE/reapply" ]; then
+		log_debug "policy_recovery op=$$ origin=$origin phase=reapply result=pending rc=$rc"
+	fi
+	log_debug "policy_apply op=$$ origin=$origin result=failed rc=$rc rollback=$rollback"
+	log_boot_diag "policy apply failed (op=$$ origin=$origin rc=$rc rollback=$rollback)"
+	return "$rc"
+}
+
+start_or_reload_service() {
+	local rc=0
+	eqos_lock || return 1
+	apply_with_recovery_locked "$1" || rc=$?
 	eqos_unlock
 	return "$rc"
+}
+
+start_service() {
+	EQOS_START_RC=0
+	start_or_reload_service start || EQOS_START_RC=$?
+	return "$EQOS_START_RC"
+}
+
+# rc.common returns this hook's status after closing the procd request.
+service_started() {
+	return "${EQOS_START_RC:-1}"
 }
 
 stop_service() {
-	local rc
+	EQOS_STOP_RC=1
 	eqos_lock || return 1
-	stop_locked
-	rc=$?
+	EQOS_STOP_RC=0
+	request_stop_locked || EQOS_STOP_RC=$?
+	log_debug "policy_stop op=$$ rc=$EQOS_STOP_RC"
 	eqos_unlock
-	return "$rc"
+	return "$EQOS_STOP_RC"
+}
+
+service_stopped() {
+	return "${EQOS_STOP_RC:-1}"
 }
 
 reload_service() {
-	start_service
+	start_or_reload_service reload
 }
 
 dhcp_reconcile() {
 	local smarthqos ipv6 rc=0 probe_clients="$EQOS_STATE/clients-next"
 	eqos_lock || return 1
+	if [ -e "$EQOS_STATE/installing" ] || [ -f "$EQOS_STATE/reapply" ]; then
+		if stop_intent_locked; then
+			stop_locked || rc=$?
+			log_debug "policy_stop op=$$ origin=dhcp_retry rc=$rc"
+		elif [ "$?" = 1 ]; then
+			apply_with_recovery_locked dhcp_retry || rc=$?
+		else
+			rc=1
+		fi
+		eqos_unlock
+		return "$rc"
+	fi
 	if [ -r "$EQOS_STATE/active" ] &&
 	   read -r smarthqos ipv6 < "$EQOS_STATE/active"; then
 		if [ -r "$EQOS_STATE/clients" ] &&
@@ -390,8 +513,7 @@ dhcp_reconcile() {
 				eqos_enrich_client_macs "$probe_clients"
 			if [ -f "$probe_clients" ] && ! cmp -s "$EQOS_STATE/clients" "$probe_clients"; then
 				rm -f "$probe_clients"
-				apply_locked || rc=1
-				eqos_cleanup_temp_files
+				apply_with_recovery_locked dhcp || rc=$?
 				eqos_unlock
 				return "$rc"
 			fi

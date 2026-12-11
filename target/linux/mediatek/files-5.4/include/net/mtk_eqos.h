@@ -8,6 +8,7 @@
 #define MTK_EQOS_PROXY_VIP_MARK	0x4000U
 #define MTK_EQOS_IPV6_VIP_MARK	0x10000000U
 
+struct iphdr;
 struct sk_buff;
 
 enum mtk_eqos_traffic {
@@ -38,6 +39,8 @@ const struct mtk_eqos_policy *mtk_eqos_ipv4_policy(void);
 enum mtk_eqos_traffic
 mtk_eqos_ipv4_classify(const struct mtk_eqos_policy *policy, __be32 addr);
 
+bool mtk_eqos_ipv4_game_udp(const struct sk_buff *skb,
+			  const struct iphdr *iph, int nhoff);
 bool mtk_eqos_mac_is_vip(const u8 *mac);
 bool mtk_eqos_proxy_vip_enabled(void);
 bool mtk_eqos_trace_enabled(void);

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 #include <linux/atomic.h>
+#include <linux/bitmap.h>
 #include <linux/cache.h>
 #include <linux/cpumask.h>
 #include <linux/etherdevice.h>
@@ -21,6 +22,7 @@
 #include <linux/sort.h>
 #include <linux/string.h>
 #include <linux/udp.h>
+#include <net/ip.h>
 #if IS_ENABLED(CONFIG_NF_CONNTRACK)
 #include <net/netfilter/nf_conntrack.h>
 #endif
@@ -197,22 +199,88 @@ static bool mtk_eqos_ipv6_is_local(const struct in6_addr *addr)
 	return false;
 }
 
-static bool mtk_eqos_udp_is_bulk_port(const struct sk_buff *skb,
-				      const struct iphdr *iph, int nhoff)
-{
-	struct udphdr _uh;
-	const struct udphdr *uh;
-	u16 sport, dport;
+struct eqos_udp_ports {
+	struct rcu_head rcu;
+	DECLARE_BITMAP(excluded, 65536);
+};
 
-	if (iph->frag_off & htons(IP_OFFSET))
+static struct eqos_udp_ports __rcu *eqos_game_udp_ports;
+
+static int eqos_set_game_udp_ports(const char *value, const struct kernel_param *kp)
+{
+	struct eqos_udp_ports *ports, *old;
+	char *copy, *cursor, *token;
+	int ret = 0;
+
+	copy = kstrdup(value, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+	ports = kzalloc(sizeof(*ports), GFP_KERNEL);
+	if (!ports) {
+		kfree(copy);
+		return -ENOMEM;
+	}
+
+	cursor = copy;
+	while ((token = strsep(&cursor, " \t\r\n")) != NULL) {
+		u16 port;
+
+		if (!*token)
+			continue;
+		if (kstrtou16(token, 10, &port) || !port) {
+			ret = -EINVAL;
+			break;
+		}
+		__set_bit(port, ports->excluded);
+	}
+	kfree(copy);
+	if (ret) {
+		kfree(ports);
+		return ret;
+	}
+
+	/* The kernel parameter lock serializes writers. */
+	old = rcu_dereference_protected(eqos_game_udp_ports, 1);
+	rcu_assign_pointer(eqos_game_udp_ports, ports);
+	if (old)
+		kfree_rcu(old, rcu);
+	return 0;
+}
+
+static const struct kernel_param_ops eqos_game_udp_ports_ops = {
+	.set = eqos_set_game_udp_ports,
+};
+late_param_cb(game_udp_exclude_ports, &eqos_game_udp_ports_ops, NULL, 0200);
+
+bool mtk_eqos_ipv4_game_udp(const struct sk_buff *skb,
+			  const struct iphdr *iph, int nhoff)
+{
+	const struct eqos_udp_ports *ports;
+	const struct udphdr *uh;
+	struct udphdr header;
+	u16 sport, dport;
+	bool eligible;
+
+	if (iph->protocol != IPPROTO_UDP || ip_is_fragment(iph) ||
+	    ntohs(iph->tot_len) < iph->ihl * 4 + sizeof(header))
 		return false;
-	uh = skb_header_pointer(skb, nhoff + iph->ihl * 4, sizeof(_uh), &_uh);
-	if (!uh)
+	uh = skb_header_pointer(skb, nhoff + iph->ihl * 4, sizeof(header), &header);
+	if (!uh || ntohs(uh->len) < sizeof(header))
 		return false;
 	sport = ntohs(uh->source);
 	dport = ntohs(uh->dest);
-	return sport == 443 || dport == 443 || sport == 80 || dport == 80;
+
+	rcu_read_lock();
+	ports = rcu_dereference(eqos_game_udp_ports);
+	if (ports)
+		eligible = !test_bit(sport, ports->excluded) &&
+			   !test_bit(dport, ports->excluded);
+	else
+		eligible = sport != 443 && dport != 443 && sport != 80 && dport != 80;
+	rcu_read_unlock();
+	return eligible;
 }
+EXPORT_SYMBOL_GPL(mtk_eqos_ipv4_game_udp);
 
 /* Select QDMA TX queue for unmarked CPU-TX packets (skb->mark & 0x3f == 0)
  * when EQoS 4-scheduler layout is active on MT7986 (NETSYS_V2):
@@ -321,8 +389,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 				if (traffic == MTK_EQOS_VIP)
 					return 0;
 				if (traffic == MTK_EQOS_GAME &&
-				    iph->protocol == IPPROTO_UDP &&
-				    !mtk_eqos_udp_is_bulk_port(skb, iph, nhoff))
+				    mtk_eqos_ipv4_game_udp(skb, iph, nhoff))
 					return 1;
 				if (traffic == MTK_EQOS_LIMITED)
 					return 31;
@@ -378,8 +445,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 		if (traffic == MTK_EQOS_VIP || v6_vip_mark || proxy_vip)
 			return 32;
 		if (traffic == MTK_EQOS_GAME &&
-		    iph->protocol == IPPROTO_UDP &&
-		    !mtk_eqos_udp_is_bulk_port(skb, iph, nhoff))
+		    mtk_eqos_ipv4_game_udp(skb, iph, nhoff))
 			return 33;
 		return 34;
 	}

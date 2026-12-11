@@ -14,11 +14,67 @@ is_int() {
 	esac
 }
 
-was_running=0
-if pidof bs20 >/dev/null 2>&1 || pidof wapp >/dev/null 2>&1; then
-	was_running=1
+# LAN hotplug and mtwifi_cfg share this lock through process startup.
+wapp_log() {
+	logger -t startwapp -p "$1" "pid=$$ $2"
+}
+
+if ! mkdir -p /var/lock || ! { exec 9>/var/lock/startwapp.lock; } || ! flock -w 15 9; then
+	wapp_log daemon.err "phase=lock result=failed"
+	exit 1
+fi
+
+wapp_running() {
+	pidof bs20 >/dev/null 2>&1 || pidof wapp >/dev/null 2>&1
+}
+
+stop_wapp() {
 	killall bs20 2>/dev/null
 	killall wapp 2>/dev/null
+	local attempt=0
+	while wapp_running; do
+		if [ "$attempt" -ge 5 ]; then
+			wapp_log daemon.err "phase=stop result=timeout"
+			return 1
+		fi
+		sleep 1
+		attempt=$((attempt + 1))
+	done
+}
+
+wait_wapp_daemon() {
+	local daemon="$1" attempt=0
+	until pidof "$daemon" >/dev/null 2>&1; do
+		if [ "$attempt" -ge 3 ]; then
+			wapp_log daemon.err "phase=start result=failed daemon=$daemon"
+			if stop_wapp; then
+				wapp_log daemon.debug "phase=process_cleanup result=ok daemon=$daemon"
+			else
+				wapp_log daemon.err "phase=process_cleanup result=failed daemon=$daemon"
+			fi
+			return 1
+		fi
+		sleep 1
+		attempt=$((attempt + 1))
+	done
+	wapp_log daemon.debug "phase=start result=observed daemon=$daemon"
+}
+
+reset_wapp_mbo() {
+	local iface="$1" enabled="$2" rc=0
+	wappctrl "$iface" mbo reset_default || rc=$?
+	[ "$enabled" = 1 ] || return 0
+	if [ "$rc" = 0 ]; then
+		wapp_log daemon.debug "phase=mbo_reset result=ok iface=$iface"
+	else
+		wapp_log daemon.warning "phase=mbo_reset result=failed iface=$iface rc=$rc"
+	fi
+}
+
+was_running=0
+if wapp_running; then
+	was_running=1
+	stop_wapp || exit 1
 fi
 
 br0_mac=""
@@ -84,15 +140,16 @@ if [ "$was_running" -eq 1 ] || [ "$rax0" -eq 1 ] || [ "$ra0" -eq 1 ]; then
 fi
 
 if [ "$rax0" -eq 1 ] && [ "$ra0" -eq 1 ]; then
-	wapp -d1 -v2 -cra0 -crax0 >/dev/null 2>&1 &
+	wapp -d1 -v2 -cra0 -crax0 >/dev/null 2>&1 9>&- &
 elif [ "$ra0" -eq 1 ] && [ "$rax0" -eq 0 ]; then
-	wapp -d1 -v2 -cra0 >/dev/null 2>&1 &
+	wapp -d1 -v2 -cra0 >/dev/null 2>&1 9>&- &
 elif [ "$rax0" -eq 1 ] && [ "$ra0" -eq 0 ]; then
-	wapp -d1 -v2 -crax0 >/dev/null 2>&1 &
+	wapp -d1 -v2 -crax0 >/dev/null 2>&1 9>&- &
 fi
 
 if [ "$rax0" -eq 1 ] || [ "$ra0" -eq 1 ]; then
 	sleep 1
+	wait_wapp_daemon wapp || exit 1
 	iwpriv ra0 set mapR2Enable=0
 	iwpriv ra0 set mapTSEnable=0
 	iwpriv ra0 set mapR3Enable=0
@@ -103,9 +160,10 @@ if [ "$rax0" -eq 1 ] || [ "$ra0" -eq 1 ]; then
 	iwpriv rax0 set DppEnable=0
 	iwpriv ra0 set mapEnable=2
 	iwpriv rax0 set mapEnable=2
-	bs20 >/dev/null 2>&1 &
-	wappctrl rax0 mbo reset_default
-	wappctrl ra0 mbo reset_default
+	bs20 >/dev/null 2>&1 9>&- &
+	wait_wapp_daemon bs20 || exit 1
+	reset_wapp_mbo rax0 "$rax0"
+	reset_wapp_mbo ra0 "$ra0"
 
 	rax0_7981="$(uci -q get wireless.default_MT7981_1_2.steeringbssid)"
 	rax0_7986="$(uci -q get wireless.default_MT7986_1_2.steeringbssid)"
@@ -125,3 +183,4 @@ if [ "$rax0" -eq 1 ] || [ "$ra0" -eq 1 ]; then
 		/sbin/setbssid ra0 "$ra0_7986"
 	fi
 fi
+exit 0

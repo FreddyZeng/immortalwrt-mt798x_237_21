@@ -2,19 +2,25 @@
 
 pre_install_dir="/etc/pre_install"
 
+exec 9>/var/lock/install_all_files.lock
+flock -x 9 || exit 1
 if [ -d "$pre_install_dir" ]; then
     set -- "$pre_install_dir"/*.ipk
     if [ -e "$1" ]; then
         logger -p daemon.debug -t install_all_files "[INSTALL-B011-01] pre-install ipk install start: dir=$pre_install_dir, first_pkg=$1"
-        opkg install "$@" --force-depends || {
+        opkg install "$@" --force-depends 9>&- || {
             logger -p daemon.err -t install_all_files "[INSTALL-B011-02] pre-install ipk install failed: dir=$pre_install_dir, first_pkg=$1"
             exit 1
         }
         logger -p daemon.debug -t install_all_files "[INSTALL-B011-03] pre-install ipk install complete: dir=$pre_install_dir"
     else
         logger -p daemon.debug -t install_all_files "[INSTALL-B011-04] pre-install directory has no ipk files: dir=$pre_install_dir"
+        exit 0
     fi
-    rm -rf "$pre_install_dir"
+    rm -rf "$pre_install_dir" || {
+        logger -p daemon.err -t install_all_files "[INSTALL-B011-07] cleanup failed: dir=$pre_install_dir"
+        exit 1
+    }
     logger -p daemon.debug -t install_all_files "[INSTALL-B011-05] pre-install directory cleaned: dir=$pre_install_dir"
 else
     logger -p daemon.debug -t install_all_files "[INSTALL-B011-06] pre-install directory missing: dir=$pre_install_dir"

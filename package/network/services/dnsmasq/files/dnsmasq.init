@@ -22,6 +22,8 @@ DHCPSCRIPT="/usr/lib/dnsmasq/dhcp-script.sh"
 DHCPSCRIPT_DEPENDS="/usr/share/libubox/jshn.sh /usr/bin/jshn /bin/ubus"
 
 DNSMASQ_DHCP_VER=4
+REDIRECT_DIR=/var/run/dnsmasq-redirect
+REDIRECT_SCRIPT=/usr/share/dnsmasq/dns-redirect.sh
 
 dnsmasq_ignore_opt() {
 	local opt="$1"
@@ -158,7 +160,73 @@ append_parm() {
 }
 
 append_server() {
+	if [ -n "$mosdns_port" ]; then
+		# Domain-specific servers (including MagicDNS) take precedence.
+		# A bare upstream or /#/ would compete with the redirect.
+		case "$1" in /\#/*) return 0 ;; /*) ;; *) return 0 ;; esac
+	fi
 	xappend "--server=$1"
+}
+
+mosdns_release_resolver() {
+	local saved=/tmp/resolv.conf.pre-mosdns
+	# The caller owns .pending until it has observed the replacement process.
+	# A second disable after an ACK failure must not overwrite the backup.
+	[ ! -e /var/run/mosdns.redirect.pending ] || MOSDNS_RELEASED=1
+	[ -f /var/run/mosdns.resolv ] || return 0
+	MOSDNS_RELEASED=1
+	if [ "$(readlink /tmp/resolv.conf)" != /var/run/mosdns.resolv ]; then
+		# Another writer replaced our link. Its resolver wins.
+		rm -f "$saved" /var/run/mosdns.resolv
+		return $?
+	fi
+	if [ -e "$saved" ] || [ -L "$saved" ]; then
+		mv -f "$saved" /tmp/resolv.conf
+	else
+		ln -sf /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf
+	fi && rm -f /var/run/mosdns.resolv
+}
+
+mosdns_resolver() {
+	local saved=/tmp/resolv.conf.pre-mosdns
+	cat > /var/run/mosdns.resolv.$$ && mv -f /var/run/mosdns.resolv.$$ /var/run/mosdns.resolv || return 1
+	[ "$(readlink /tmp/resolv.conf)" = /var/run/mosdns.resolv ] && return 0
+	rm -f "$saved" || return 1
+	if [ -L /tmp/resolv.conf ] || [ -f /tmp/resolv.conf ]; then
+		cp -P /tmp/resolv.conf "$saved" || return 1
+	fi
+	ln -s /var/run/mosdns.resolv /tmp/resolv.conf.$$ && mv -f /tmp/resolv.conf.$$ /tmp/resolv.conf
+}
+
+mosdns_overlay() {
+	local port dnssec
+	mosdns_port=""
+	[ "$1" = "$MOSDNS_INSTANCE" ] || return 0
+	[ ! -f /var/run/mosdns.redirect ] || read -r port < /var/run/mosdns.redirect
+	case "$port" in ''|*[!0-9]*) mosdns_release_resolver; return $? ;; esac
+	if [ "$port" -le 0 ] || [ "$port" -gt 65535 ]; then
+		mosdns_release_resolver
+		return $?
+	fi
+	mosdns_port="$port"
+	config_set "$1" noresolv 1
+	config_set "$1" localuse 1
+	config_set "$1" cachelocal 1
+	config_set "$1" rebind_protection 0
+	config_get_bool dnssec "$1" dnssec 0
+	# DNSSEC requires a cache at least as large as the dnsmasq default.
+	[ "$dnssec" = 1 ] || config_set "$1" cachesize 0
+	xappend "--server=127.0.0.1#$port"
+	logger -t dnsmasq -p daemon.debug "mosdns overlay instance=$1 port=$port localuse=1"
+}
+
+dnsmasq_local_resolver() {
+	[ "$ADD_LOCAL_DOMAIN" = 1 ] && [ -n "$DOMAIN" ] && echo "search $DOMAIN"
+	local server
+	for server in $DNS_SERVERS 127.0.0.1; do
+		echo "nameserver $server"
+	done
+	if [ -e /proc/sys/net/ipv6 ]; then echo "nameserver ::1"; fi
 }
 
 append_rev_server() {
@@ -812,10 +880,10 @@ dnsmasq_start()
 {
 	local cfg="$1"
 	local disabled user_dhcpscript
-	local resolvfile resolvdir localuse=0
+	local resolvfile resolvdir localuse=0 mosdns_port
 
 	config_get_bool disabled "$cfg" disabled 0
-	[ "$disabled" -gt 0 ] && return 0
+	[ "$disabled" -eq 0 ] || return 0
 
 	# reset list of DOMAINS, DNS servers and EXTRA mounts (for each dnsmasq instance)
 	DNS_SERVERS=""
@@ -836,6 +904,7 @@ dnsmasq_start()
 
 	echo "# auto-generated config file from /etc/config/dhcp" > $CONFIGFILE_TMP
 	echo "# auto-generated config file from /etc/config/dhcp" > $HOSTFILE_TMP
+	mosdns_overlay "$cfg" || return 1
 
 	local dnsmasqconffile="/etc/dnsmasq.${cfg}.conf"
 	if [ ! -r "$dnsmasqconffile" ]; then
@@ -1120,23 +1189,19 @@ dnsmasq_start()
 	echo >> $CONFIGFILE_TMP
 
 	echo >> $CONFIGFILE_TMP
-	mv -f $CONFIGFILE_TMP $CONFIGFILE
-	mv -f $HOSTFILE_TMP $HOSTFILE
+	mv -f $CONFIGFILE_TMP $CONFIGFILE || return 1
+	mv -f $HOSTFILE_TMP $HOSTFILE || return 1
 
-	[ "$localuse" -gt 0 ] && {
-		rm -f /tmp/resolv.conf
-		[ $ADD_LOCAL_DOMAIN -eq 1 ] && [ -n "$DOMAIN" ] && {
-			echo "search $DOMAIN" >> /tmp/resolv.conf
-		}
-		DNS_SERVERS="$DNS_SERVERS 127.0.0.1"
-		[ -e /proc/sys/net/ipv6 ] && DNS_SERVERS="$DNS_SERVERS ::1"
-		for DNS_SERVER in $DNS_SERVERS ; do
-			echo "nameserver $DNS_SERVER" >> /tmp/resolv.conf
-		done
-	}
+	if [ -n "$mosdns_port" ]; then
+		dnsmasq_local_resolver | mosdns_resolver || return 1
+	elif [ "$localuse" -gt 0 ] && [ "$MOSDNS_RELEASED" != 1 ] && [ "$(readlink /tmp/resolv.conf)" != /var/run/mosdns.resolv ]; then
+		dnsmasq_local_resolver > /tmp/resolv.conf.$$ && mv -f /tmp/resolv.conf.$$ /tmp/resolv.conf || return 1
+	fi
 
+	local pidfile="/var/run/dnsmasq/dnsmasq.$cfg${mosdns_port:+.mosdns.$mosdns_port}.pid"
+	[ "$cfg" != "$MOSDNS_INSTANCE" ] || MOSDNS_PIDFILE="$pidfile"
 	procd_open_instance $cfg
-	procd_set_param command $PROG -C $CONFIGFILE -k -x /var/run/dnsmasq/dnsmasq."${cfg}".pid
+	procd_set_param command $PROG -C $CONFIGFILE -k -x "$pidfile"
 	procd_set_param file $CONFIGFILE
 	[ -n "$user_dhcpscript" ] && procd_set_param env USER_DHCPSCRIPT="$user_dhcpscript"
 	procd_set_param respawn
@@ -1148,118 +1213,153 @@ dnsmasq_start()
 	procd_add_jail_mount /etc/passwd /etc/group /etc/TZ /etc/hosts /etc/ethers
 	procd_add_jail_mount_rw /var/run/dnsmasq/ $leasefile
 
-	local dns_redirect dns_port fw_include="/var/etc/dnsmasq.${cfg}.include"
+	local dns_redirect dns_port
 	config_get_bool dns_redirect "$cfg" dns_redirect 0
 	config_get dns_port "$cfg" port 53
-	if [ "$dns_redirect" = 1 ]; then
-		case "$dns_port" in
-			''|0|*[!0-9]*) rm -f "$fw_include" ;;
-			*)
-				if [ "$dns_port" -ge 1 ] && [ "$dns_port" -le 65535 ]; then
-					dnsmasq_write_fw_include "$dns_port" "$fw_include"
-					procd_open_data
-					json_add_array firewall
-						json_add_object ""
-						json_add_string type script
-						json_add_string path "$fw_include"
-						json_add_boolean reload 1
-						json_close_object
-					json_close_array
-					procd_close_data
-				else
-					rm -f "$fw_include"
-				fi
-				;;
-		esac
-	else
-		rm -f "$fw_include"
+	case "$dns_port" in ''|*[!0-9]*) dns_port=0 ;; esac
+	if [ "$dns_redirect" = 1 ] && [ "$dns_port" -ge 1 ] && [ "$dns_port" -le 65535 ]; then
+		append DNS_REDIRECT_PLAN "$cfg $dns_port" "$N"
+		procd_open_data
+		json_add_array firewall
+			json_add_object ""
+			json_add_string type script
+			json_add_string path "$REDIRECT_SCRIPT"
+			json_add_boolean reload 1
+			json_close_object
+		json_close_array
+		procd_close_data
 	fi
 
 	procd_close_instance
-
-	if [ "$dns_redirect" = 1 ] && [ -r "$fw_include" ]; then
-		/bin/sh "$fw_include"
-	fi
-}
-
-dnsmasq_lan_devs()
-{
-	local dev
-	(
-		dev="$(ubus call network.interface.lan status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
-		[ -n "$dev" ] && echo "$dev"
-		dev="$(uci -q get network.lan.device 2>/dev/null)"
-		[ -n "$dev" ] && echo "$dev"
-		echo "br-lan"
-	) | awk 'NF && $0 ~ /^[a-zA-Z0-9_.:-]+$/ && !seen[$0]++'
-}
-
-dnsmasq_write_fw_include()
-{
-	local dns_port="$1" fw_include="${2:-/var/etc/dnsmasq.include}" lan_devs
-	lan_devs="$(dnsmasq_lan_devs | tr '\n' ' ')"
-	[ -n "$lan_devs" ] || lan_devs="br-lan"
-	mkdir -p "$(dirname "$fw_include")"
-	cat > "$fw_include" <<EOF
-#!/bin/sh
-# Auto-generated by /etc/init.d/dnsmasq (fw3 reload-safe DNS redirect)
-
-dnsmasq_clear_table() {
-	local save_cmd="\$1" restore_cmd="\$2" rules
-	command -v "\$save_cmd" >/dev/null 2>&1 || return 0
-	command -v "\$restore_cmd" >/dev/null 2>&1 || return 0
-	rules="\$(\$save_cmd -t nat 2>/dev/null | awk '/^-A PREROUTING / && \$0 ~ /--comment ("DNSMASQ"|DNSMASQ)( |$)/ { sub(/^-A /, "-D "); print }')"
-	[ -n "\$rules" ] || return 0
-	printf '*nat\n%s\nCOMMIT\n' "\$rules" | "\$restore_cmd" --wait=5 --noflush 2>/dev/null || true
-}
-
-dnsmasq_clear_table iptables-save iptables-restore
-dnsmasq_clear_table ip6tables-save ip6tables-restore
-
-for lan_dev in $lan_devs; do
-	for proto in udp tcp; do
-		iptables -w 5 -t nat -C PREROUTING -i "\$lan_dev" -p "\$proto" --dport 53 -m comment --comment "DNSMASQ" -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
-			iptables -w 5 -t nat -A PREROUTING -i "\$lan_dev" -p "\$proto" --dport 53 -m comment --comment "DNSMASQ" -j REDIRECT --to-ports "$dns_port"
-		if command -v ip6tables >/dev/null 2>&1; then
-			ip6tables -w 5 -t nat -C PREROUTING -i "\$lan_dev" -p "\$proto" --dport 53 -m comment --comment "DNSMASQ" -j REDIRECT --to-ports "$dns_port" 2>/dev/null ||
-				ip6tables -w 5 -t nat -A PREROUTING -i "\$lan_dev" -p "\$proto" --dport 53 -m comment --comment "DNSMASQ" -j REDIRECT --to-ports "$dns_port"
-		fi
-	done
-done
-EOF
-	chmod 0755 "$fw_include"
+	[ "$cfg" != "$MOSDNS_INSTANCE" ] || MOSDNS_APPLIED=1
 }
 
 dnsmasq_stop()
 {
 	local cfg="$1"
 	local noresolv resolvfile localuse=0
+	[ "$cfg" != "$MOSDNS_INSTANCE" ] || mosdns_release_resolver || return 1
 
 	config_get_bool noresolv "$cfg" noresolv 0
 	config_get resolvfile "$cfg" "resolvfile"
-
 	[ "$noresolv" = 0 ] && [ "$resolvfile" = "/tmp/resolv.conf.d/resolv.conf.auto" ] && localuse=1
 	config_get_bool localuse "$cfg" localuse "$localuse"
-	[ "$localuse" -gt 0 ] && ln -sf "/tmp/resolv.conf.d/resolv.conf.auto" /tmp/resolv.conf
-
-	rm -f "${BASEDHCPSTAMPFILE}.${cfg}.*.dhcp" "/var/etc/dnsmasq.${cfg}.include"
+	if [ "$MOSDNS_RELEASED" != 1 ] && [ "$localuse" -gt 0 ] &&
+	   [ "$(readlink /tmp/resolv.conf)" != /var/run/mosdns.resolv ]; then
+		ln -sf /tmp/resolv.conf.d/resolv.conf.auto /tmp/resolv.conf || return 1
+	fi
+	rm -f "${BASEDHCPSTAMPFILE}.${cfg}."*.dhcp
 }
 
-iptables_clear_table()
-{
-	local save_cmd="$1" restore_cmd="$2" rules
-	command -v "$save_cmd" >/dev/null 2>&1 || return 0
-	command -v "$restore_cmd" >/dev/null 2>&1 || return 0
-	rules="$($save_cmd -t nat 2>/dev/null | awk '/^-A PREROUTING / && $0 ~ /--comment ("DNSMASQ"|DNSMASQ)( |$)/ { sub(/^-A /, "-D "); print }')"
-	[ -n "$rules" ] || return 0
-	printf '*nat\n%s\nCOMMIT\n' "$rules" | "$restore_cmd" --wait=5 --noflush 2>/dev/null || true
+# procd serializes init calls. Only those calls publish a new manifest.
+# fw3 replays the most recently published manifest, never a partial UCI edit.
+redirect_visit() {
+	local cfg="$1" op="$2" target="$3" prev port
+	seen="$seen $cfg "
+	if [ -n "$target" ] && [ "$cfg" != "$target" ]; then
+		while read -r prev port; do
+			[ "$cfg" != "$prev" ] || append DNS_REDIRECT_PLAN "$cfg $port" "$N"
+		done <<EOF
+$DNS_REDIRECT_PREVIOUS
+EOF
+	elif [ "$op" = start ]; then
+		# rc.common would otherwise submit a partial set on generation failure.
+		dnsmasq_start "$cfg" || {
+			logger -t dnsmasq "redirect op=$$ phase=generate instance=$cfg result=failed"
+			exit 1
+		}
+	fi
 }
 
-iptables_clear()
-{
-	rm -f /var/etc/dnsmasq*.include
-	iptables_clear_table iptables-save iptables-restore
-	iptables_clear_table ip6tables-save ip6tables-restore
+plan_redirects() {
+	local seen="" prev port stale=""
+	DNS_REDIRECT_TARGET="$2"
+	DNS_REDIRECT_PLAN=
+	DNS_REDIRECT_PREVIOUS=
+	if [ -e "$REDIRECT_DIR/ports" ]; then
+		DNS_REDIRECT_PREVIOUS="$(cat "$REDIRECT_DIR/ports")" || exit 1
+	fi
+	config_foreach redirect_visit dnsmasq "$1" "$2"
+	# A targeted procd add/delete leaves all other running instances alone,
+	# even when their sections were removed since the last full set.
+	[ -n "$2" ] || return 0
+	while read -r prev port; do
+		case "$prev" in ''|"$2") continue ;; esac
+		case "$seen" in *" $prev "*) continue ;; esac
+		append stale "$prev $port" "$N"
+	done <<EOF
+$DNS_REDIRECT_PREVIOUS
+EOF
+	[ -z "$stale" ] || DNS_REDIRECT_PLAN="$stale${DNS_REDIRECT_PLAN:+$N$DNS_REDIRECT_PLAN}"
+}
+
+sync_redirects() {
+	local instance="$1"
+	[ -n "$2" ] || [ -e "$REDIRECT_DIR/ports" ] || return 0
+	DNS_REDIRECT_UPDATE=1 DNS_REDIRECT_PORTS="$2" "$REDIRECT_SCRIPT" || {
+		logger -t dnsmasq "redirect op=$$ instance=${instance:-all} result=retry_pending"
+		return 1
+	}
+}
+
+service_started() {
+	if [ "${PROCD_LAST_UBUS_RC:-1}" != 0 ]; then
+		logger -t dnsmasq "redirect op=$$ phase=procd_start rc=$PROCD_LAST_UBUS_RC"
+		return 1
+	fi
+	sync_redirects "$DNS_REDIRECT_TARGET" "$DNS_REDIRECT_PLAN"
+}
+
+rollback_redirects() {
+	sync_redirects "$DNS_REDIRECT_TARGET" "$DNS_REDIRECT_PREVIOUS" ||
+		logger -t dnsmasq "redirect op=$$ phase=rollback result=retry_pending"
+	return 1
+}
+
+finish_dnsmasq_stop() {
+	dnsmasq_stop "$1" || {
+		logger -t dnsmasq "stop op=$$ instance=$1 phase=cleanup result=failed"
+		cleanup_rc=1
+	}
+}
+
+# A lost delete reply and an already stopped instance both need a readback.
+# Use a subshell so the procd JSON namespace and the next request stay intact.
+redirect_listener_state() (
+	local reply names name running
+	reply="$(ubus -t 2 call service list '{"name":"dnsmasq"}')" || exit 2
+	json_load "$reply" || exit 2
+	json_select dnsmasq >/dev/null 2>&1 || exit 1
+	json_select instances >/dev/null 2>&1 || exit 1
+	json_get_keys names || exit 2
+	for name in $names; do
+		[ -z "$DNS_REDIRECT_TARGET" ] || [ "$name" = "$DNS_REDIRECT_TARGET" ] || continue
+		json_select "$name" || exit 2
+		json_get_var running running
+		[ "$running" = 1 ] && exit 0
+		exit 2
+	done
+	exit 1
+)
+
+service_stopped() {
+	local cleanup_rc=0 MOSDNS_RELEASED=0 MOSDNS_INSTANCE="$DNS_REDIRECT_PRIMARY"
+	if [ "${PROCD_LAST_UBUS_RC:-1}" != 0 ]; then
+		logger -t dnsmasq "redirect op=$$ phase=procd_delete rc=$PROCD_LAST_UBUS_RC"
+		local state=0
+		redirect_listener_state || state=$?
+		case "$state" in
+			0) rollback_redirects; return 1 ;;
+			1) logger -t dnsmasq -p daemon.debug "redirect op=$$ phase=delete_verify result=absent" ;;
+			*) logger -t dnsmasq "redirect op=$$ phase=delete_verify result=unknown"; return 1 ;;
+		esac
+	fi
+	if [ -n "$DNS_REDIRECT_TARGET" ]; then
+		finish_dnsmasq_stop "$DNS_REDIRECT_TARGET"
+	else
+		config_foreach finish_dnsmasq_stop dnsmasq
+	fi
+	return "$cleanup_rc"
 }
 
 add_interface_trigger()
@@ -1289,7 +1389,7 @@ boot()
 
 start_service() {
 	local instance="$1"
-	local instance_found=0
+	local instance_found=0 MOSDNS_RELEASED=0 MOSDNS_INSTANCE=""
 	local first_instance=""
 
 	. /lib/functions/network.sh
@@ -1298,6 +1398,7 @@ start_service() {
 		local type="$1"
 		local name="$2"
 		if [ "$type" = "dnsmasq" ]; then
+			[ -n "$MOSDNS_INSTANCE" ] || MOSDNS_INSTANCE="$name"
 			if [ -n "$instance" ] && [ "$instance" = "$name" ]; then
 				instance_found=1
 			fi
@@ -1318,46 +1419,77 @@ start_service() {
 	}
 
 	DEFAULT_INSTANCE=""
-	config_load dhcp
+	config_load dhcp || exit 1
 	if [ -z "$DEFAULT_INSTANCE" ]; then
 		DEFAULT_INSTANCE="$first_instance" # No unnamed config section was found.
 	fi
 
-	if [ -n "$instance" ]; then
-		[ "$instance_found" -gt 0 ] || return
-		dnsmasq_start "$instance"
-	else
-		config_foreach dnsmasq_start dnsmasq
-	fi
+	[ -z "$instance" ] || [ "$instance_found" -gt 0 ] || exit 1
+	plan_redirects start "$instance"
+}
+
+# ubus set queues a restart. Wait for the requested mode to publish its
+# own pid, so an old process or a stale pidfile cannot acknowledge it.
+mosdns_wait_instance() {
+	local tries=0 pid
+	[ -n "$MOSDNS_PIDFILE" ] || return 1
+	while [ "$tries" -lt 8 ]; do
+		pid="$(cat "$MOSDNS_PIDFILE" 2>/dev/null)"
+		case "$pid" in
+			''|0|*[!0-9]*) ;;
+			*)
+				if kill -0 "$pid" 2>/dev/null && [ -r "/proc/$pid/cmdline" ] &&
+					tr '\000' '\n' < "/proc/$pid/cmdline" | grep -Fqx "$MOSDNS_PIDFILE"; then
+					return 0
+				fi
+				;;
+		esac
+		tries=$((tries + 1))
+		sleep 1
+	done
+	logger -t dnsmasq "mosdns sync timed out waiting for replacement instance"
+	return 1
 }
 
 reload_service() {
-	iptables_clear
+	local MOSDNS_APPLIED=0 MOSDNS_PIDFILE="" PROCD_LAST_UBUS_RC=1 set_rc
 	rc_procd start_service "$@"
+	set_rc=$PROCD_LAST_UBUS_RC
+	service_started || return 1
+	if [ "$MOSDNS_SYNC" = 1 ]; then
+		logger -t dnsmasq -p daemon.debug "mosdns sync generated=$MOSDNS_APPLIED set=$set_rc"
+		[ "$MOSDNS_APPLIED" = 1 ] && [ "$set_rc" = 0 ] && mosdns_wait_instance || return 1
+	fi
 	procd_send_signal dnsmasq "$@"
+	[ "$PROCD_LAST_UBUS_RC" = 0 ]
 }
 
 stop_service() {
 	local instance="$1"
-	local instance_found=0
+	local MOSDNS_INSTANCE=""
 
 	config_cb() {
 		local type="$1"
 		local name="$2"
 		if [ "$type" = "dnsmasq" ]; then
-			if [ -n "$instance" ] && [ "$instance" = "$name" ]; then
-				instance_found=1
-			fi
+			[ -n "$MOSDNS_INSTANCE" ] || MOSDNS_INSTANCE="$name"
 		fi
 	}
 
-	config_load dhcp
+	config_load dhcp || exit 1
 
-	if [ -n "$instance" ]; then
-		[ "$instance_found" -gt 0 ] || return
-		dnsmasq_stop "$instance"
-	else
-		config_foreach dnsmasq_stop dnsmasq
-	fi
-	iptables_clear
+	case "$instance" in *[!a-zA-Z0-9_]*) exit 1 ;; esac
+	DNS_REDIRECT_PRIMARY="$MOSDNS_INSTANCE"
+	plan_redirects stop "$instance"
+	# Revoke before delete. Leave the listener running if revocation fails.
+	sync_redirects "$instance" "$DNS_REDIRECT_PLAN" || {
+		rollback_redirects
+		exit 1
+	}
+}
+
+# rc.common's default restart unconditionally starts after a failed stop.
+restart() {
+	stop "$@" || return 1
+	start "$@"
 }

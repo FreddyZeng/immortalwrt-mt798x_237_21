@@ -36,9 +36,26 @@ apply_defaults() {
 	fi
 }
 
-start() {
-	apply_defaults
+apply_config() {
 	for CONF in /etc/sysctl.d/*.conf /etc/sysctl.conf; do
 		[ -f "$CONF" ] && sysctl -e -p "$CONF" >&-
 	done
+}
+
+start() {
+	apply_defaults
+	if [ ! -x /sbin/mtkhqos ]; then
+		apply_config
+		return $?
+	fi
+
+	# mtkhqos conditionally raises buffer caps. Serialize the whole config
+	# pass so no higher cap can land between that check and its write.
+	(
+		if ! mkdir -p /var/lock || ! { exec 9>/var/lock/sysctl-net-core-buffers.lock; } || ! flock -w 15 9; then
+			logger -p daemon.err -t sysctl "phase=config result=lock_failed"
+			exit 1
+		fi
+		apply_config
+	)
 }

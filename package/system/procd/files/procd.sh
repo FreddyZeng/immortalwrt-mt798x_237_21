@@ -79,7 +79,10 @@ _procd_ubus_call() {
 	local cmd="$1"
 
 	[ -n "$PROCD_DEBUG" ] && json_dump >&2
+	# Preserve the actual result across json_cleanup and namespace restoration.
+	# Keep the existing wrapper return convention for unrelated services.
 	ubus call service "$cmd" "$(json_dump)"
+	PROCD_LAST_UBUS_RC=$?
 	json_cleanup
 }
 

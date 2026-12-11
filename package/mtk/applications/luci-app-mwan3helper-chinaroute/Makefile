@@ -6,7 +6,7 @@
 include $(TOPDIR)/rules.mk
 
 LUCI_TITLE:=LuCI support for MWAN3 Helper chinaroute
-LUCI_DEPENDS:= dnsmasq-full +ipset
+LUCI_DEPENDS:= dnsmasq-full +ipset +ip-full
 LUCI_PKGARCH:=all
 PKG_VERSION:=1
 PKG_RELEASE:=3

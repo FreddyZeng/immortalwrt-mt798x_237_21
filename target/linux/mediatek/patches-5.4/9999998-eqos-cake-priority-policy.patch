@@ -287,9 +287,9 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +		return MTK_EQOS_NORMAL;
 +	}
 +
-+	small_udp = iph->protocol == IPPROTO_UDP && !skb_is_gso(skb) &&
-+		    !(iph->frag_off & htons(IP_MF | IP_OFFSET)) &&
-+		    ntohs(iph->tot_len) <= 300;
++	small_udp = !skb_is_gso(skb) &&
++		    ntohs(iph->tot_len) <= 300 &&
++		    mtk_eqos_ipv4_game_udp(skb, iph, nhoff);
 +	rcu_read_lock();
 +	policy = mtk_eqos_ipv4_policy();
 +	traffic = cake_ipv4_endpoints(policy, iph, small_udp);

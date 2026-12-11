@@ -50,6 +50,12 @@ mediatek_setup_interfaces()
 	esac
 }
 
+n60_valid_unicast_mac()
+{
+	[ "$1" != "00:00:00:00:00:00" ] &&
+		printf '%s\n' "$1" | grep -Eq '^[0-9A-Fa-f][02468AaCcEe](:[0-9A-Fa-f]{2}){5}$'
+}
+
 mediatek_setup_macs()
 {
 	local board="$1"
@@ -59,9 +65,20 @@ mediatek_setup_macs()
 
 	case $board in
 	*netcore,n60*)
-		wifi_mac=$(mtd_get_mac_binary $part_name 4)
-		lan_mac="$(macaddr_add $wifi_mac -1)"
-		wan_mac="$(macaddr_add $wifi_mac -2)"
+		local wifi_mac
+		if ! wifi_mac="$(mtd_get_mac_binary "$part_name" 4)" ||
+		   ! n60_valid_unicast_mac "$wifi_mac"; then
+			logger -p daemon.warning -t board-network "board=$board phase=factory_mac result=invalid"
+			return 0
+		fi
+		lan_mac="$(macaddr_add "$wifi_mac" -1)"
+		wan_mac="$(macaddr_add "$wifi_mac" -2)"
+		if ! n60_valid_unicast_mac "$lan_mac" || ! n60_valid_unicast_mac "$wan_mac" ||
+		   [ "$lan_mac" = "$wan_mac" ]; then
+			logger -p daemon.warning -t board-network "board=$board phase=derived_mac result=invalid"
+			return 0
+		fi
+		logger -p daemon.debug -t board-network "board=$board phase=derived_mac result=ok"
 		;;
 	glinet,gl-mt6000)
 		label_mac=$(mmc_get_mac_binary factory 0x0a)

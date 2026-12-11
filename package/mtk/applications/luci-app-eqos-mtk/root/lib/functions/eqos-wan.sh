@@ -59,20 +59,65 @@ eqos_wan_rules() {
 	) | iptables-restore --wait=10 --noflush
 }
 
+# Deletion and absence both terminate the delete loop. A fresh query
+# distinguishes a completed cleanup from a failed command or a partial delete.
+eqos_delete_wan_rule() {
+	local pref="$1" table="$2" expected="$3" rules attempts=0
+	shift 3
+	while [ "$attempts" -lt 16 ] && ip -4 rule del pref "$pref" table "$table" "$@" 2>/dev/null; do
+		attempts=$((attempts + 1))
+	done
+	if ! rules="$(ip -4 rule show pref "$pref" table "$table" 2>/dev/null)"; then
+		log_debug "wan_cleanup op=$$ phase=rule_query pref=$pref result=failed"
+		return 1
+	fi
+	if printf '%s\n' "$rules" | grep -Eq "$expected"; then
+		log_debug "wan_cleanup op=$$ phase=rule_verify pref=$pref result=present removed=$attempts"
+		return 1
+	fi
+}
+
 eqos_forget_main_suppress() {
-	while ip -4 rule del pref "$EQOS_WAN_MAIN_PREF" lookup main suppress_prefixlength 0 2>/dev/null; do :; done
-	return 0
+	eqos_delete_wan_rule "$EQOS_WAN_MAIN_PREF" main 'lookup main suppress_prefixlength 0( |$)' \
+		suppress_prefixlength 0
 }
 
 eqos_forget_wan() {
-	local index="$1" mark="$2" table="$3"
-	local pref=$((24020 + index))
-	# The preference is allocated by this service for its own policy rules.
-	while ip -4 rule del pref "$pref" fwmark "$mark/$EQOS_WAN_MARK_MASK" table "$table" 2>/dev/null; do :; done
+	local index="$1" mark="$2" table="$3" dev="$4" gateway="$5" routes rc=0
+	local pref=$((24020 + index)) mark_hex legacy_hex
+	mark_hex="$(printf '%x' "$mark")"
+	legacy_hex="$(printf '%x' "$((20 + index))")"
+	eqos_delete_wan_rule "$pref" "$table" "fwmark 0x0*${mark_hex}/0x0*f000000 lookup [^ ]+( |$)" \
+		fwmark "$mark/$EQOS_WAN_MARK_MASK" || rc=1
 	# Clean up any legacy unmasked rule on live upgrade.
-	while ip -4 rule del pref "$pref" fwmark "$((20 + index))" table "$table" 2>/dev/null; do :; done
-	ip -4 route del default proto static table "$table" 2>/dev/null
-	return 0
+	eqos_delete_wan_rule "$pref" "$table" "fwmark 0x0*${legacy_hex}(/0x[fF]{8})? lookup [^ ]+( |$)" \
+		fwmark "$((20 + index))" || rc=1
+	if [ "$gateway" = "-" ]; then
+		set -- dev "$dev"
+	else
+		set -- via "$gateway" dev "$dev"
+	fi
+	ip -4 route del default "$@" proto static table "$table" 2>/dev/null || :
+	# An empty FIB table can make a table-specific dump fail as well.
+	if ! routes="$(ip -4 -N route show table all exact default proto static 2>/dev/null)"; then
+		log_debug "wan_cleanup op=$$ phase=route_query table=$table result=failed"
+		rc=1
+	elif printf '%s\n' "$routes" | awk -v tbl="$table" -v dev="$dev" -v gw="$gateway" '
+		$1 == "default" {
+			t=""; d=""; g="-"
+			for (i=2; i<NF; i++) {
+				if ($i=="table") t=$(i+1)
+				if ($i=="dev") d=$(i+1)
+				if ($i=="via") g=$(i+1)
+			}
+			if (t==tbl && d==dev && g==gw) found=1
+		}
+		END { exit !found }
+	'; then
+		log_debug "wan_cleanup op=$$ phase=route_verify table=$table result=present"
+		rc=1
+	fi
+	return "$rc"
 }
 
 eqos_wan_rollback() {
@@ -80,17 +125,20 @@ eqos_wan_rollback() {
 	eqos_wan_rules /dev/null /dev/null || rc=1
 	while read -r index mark table dev gateway; do
 		[ -n "$index" ] || continue
-		eqos_forget_wan "$index" "$mark" "$table"
-	done < "$state"
-	eqos_forget_main_suppress
-	[ "$rc" != 0 ] || : > "$state"
+		eqos_forget_wan "$index" "$mark" "$table" "$dev" "$gateway" || rc=1
+	done < "$state" || rc=1
+	eqos_forget_main_suppress || rc=1
+	if [ "$rc" = 0 ]; then
+		: > "$state" || rc=1
+	fi
+	log_debug "wan_cleanup op=$$ phase=rollback rc=$rc"
 	return "$rc"
 }
 
 loadbalance() {
 	local interfaces="$1" clients="$2"
 	local state="$EQOS_STATE/wan-routes" plan="$EQOS_STATE/wan-next"
-	local index=0 iface dev route gateway mark mark_hex pref table changed=0
+	local index=0 iface dev route gateway mark mark_hex pref table changed=0 cleanup_rc=0
 
 	[ -f "$state" ] || : > "$state" || return 1
 	: > "$plan" || return 1
@@ -103,7 +151,11 @@ loadbalance() {
 		case "$dev" in
 			""|*[!a-zA-Z0-9_.:-]*) index=$((index + 1)); continue ;;
 		esac
-		route="$(ip -4 route show default dev "$dev" 2>/dev/null | awk '$1 == "default" {print; exit}')"
+		route="$(ip -4 route show default dev "$dev" 2>/dev/null)" || {
+			log_debug "wan_apply op=$$ phase=route_query slot=$index result=failed"
+			return 1
+		}
+		route="$(printf '%s\n' "$route" | awk '$1 == "default" {print; exit}')"
 		if [ -n "$route" ]; then
 			gateway="$(echo "$route" | awk '{for(i=2;i<NF;i++) if ($i=="via") { print $(i+1); exit }}')"
 			[ -n "$gateway" ] || gateway=-
@@ -121,14 +173,17 @@ loadbalance() {
 		while read -r index mark table dev gateway; do
 			[ -n "$index" ] || continue
 			grep -qxF "$index $mark $table $dev $gateway" "$plan" ||
-				eqos_forget_wan "$index" "$mark" "$table"
-		done < "$state"
-		[ -s "$plan" ] || eqos_forget_main_suppress
+				eqos_forget_wan "$index" "$mark" "$table" "$dev" "$gateway" || cleanup_rc=1
+		done < "$state" || cleanup_rc=1
+		if [ "$cleanup_rc" != 0 ]; then
+			log_debug "wan_cleanup op=$$ phase=reconfigure result=retry_pending"
+			return 1
+		fi
 		changed=1
 	fi
 
 	if [ ! -s "$plan" ]; then
-		eqos_forget_main_suppress
+		eqos_forget_main_suppress || return 1
 		if [ "$changed" = 0 ] &&
 		   ! iptables -t mangle -C PREROUTING -i br-lan -j eqos_wan 2>/dev/null; then
 			wan_policy_changed=0
@@ -137,7 +192,7 @@ loadbalance() {
 	fi
 
 	# Record ownership before writing routes so a failed apply can clean both.
-	cp "$plan" "$state" || return 1
+	cp "$plan" "$state.next" && mv -f "$state.next" "$state" || return 1
 
 	if [ -s "$plan" ]; then
 		# Ensure LAN/VLAN/Tailscale/ZeroTier/WireGuard/static routes in main

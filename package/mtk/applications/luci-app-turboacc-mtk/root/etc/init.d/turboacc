@@ -7,50 +7,91 @@ STOP=10
 
 nat_modes() {
 	awk '
+		function addr_key(addr, parts, mask, n, j, oct, rem) {
+			n=split(addr, parts, "/")
+			if (n == 1) return addr "/32"
+			if (split(parts[2], mask, "[.]") != 4) return addr
+			n=0
+			for (j=1; j<=4; j++) {
+				oct=mask[j]+0
+				for (rem=128; rem>=1 && oct>=rem; rem/=2) {
+					n++
+					oct-=rem
+				}
+				if (oct != 0 || (rem>=1 && j<4 && mask[j+1] != 0)) return addr
+			}
+			return parts[1] "/" n
+		}
 		{ sub(/^iptables -t nat /, "") }
 		$1 == "-A" && $2 ~ /^zone_.*_(pre|post)routing$/ {
-			target=""; mode=""
-			for (i=3; i<NF; i++) {
-				if ($i == "-j") target=$(i+1)
-				if ($i == "--mode") mode=$(i+1)
+			target=""; mode=""; matchspec=""; neg=""
+			for (i=3; i<=NF; i++) {
+				if ($i == "-j") { target=$(++i); continue }
+				if ($i == "--mode") { mode=$(++i); continue }
+				if ($i == "!") { neg="!"; continue }
+				if ($i == "-s" || $i == "-d") {
+					opt=$i; addr=addr_key($(++i))
+					if (addr != "0.0.0.0/0" || neg != "")
+						matchspec=matchspec " " neg opt " " addr
+					neg=""
+					continue
+				}
+				matchspec=matchspec " " neg $i
+				neg=""
 			}
-			if (target == "FULLCONENAT" || target == "MASQUERADE")
-				print $2, target, mode
+			if (target == "FULLCONENAT" || target == "MASQUERADE") {
+				if (mode == "") mode="-"
+				print $2, target, mode matchspec
+			}
 		}
-	' | sort
+	'
 }
 
 firewall_nat_applied() {
 	local expected actual
 	expected="$(fw3 -q -4 print 9>&-)" || return 1
 	actual="$(iptables-save -t nat 9>&-)" || return 1
+	expected="$(printf '%s\n' "$expected" | nat_modes)" || return 1
+	actual="$(printf '%s\n' "$actual" | nat_modes)" || return 1
 	{
-		printf '%s\n' "$expected" | nat_modes
-		printf '%s\n' '---'
-		printf '%s\n' "$actual" | nat_modes
+		printf '%s\n' "$expected" '---' "$actual"
 	} | awk '
 		$0 == "---" { phase = 1; next }
-		!phase {
-			if (NF) {
-				exp_rule[$0] = 1
-				if ($2 == "FULLCONENAT" || $3 == "fullcone")
-					exp_fc[$0] = 1
-			}
+		!phase && NF {
+			expected_rule[$1, ++expected_count[$1]]=$0
 			next
 		}
 		NF {
-			act_rule[$0] = 1
-			if (($2 == "FULLCONENAT" || $3 == "fullcone") && !($0 in exp_fc))
-				bad = 1
+			if ($1 in expected_count) {
+				if (expected_rule[$1, ++actual_count[$1]] != $0)
+					bad=1
+			} else if ($2 == "FULLCONENAT" || $3 == "fullcone") {
+				# Ignore unrelated plain MASQUERADE in third-party zones.
+				bad=1
+			}
 		}
 		END {
 			if (bad) exit 1
-			for (r in exp_rule)
-				if (!(r in act_rule)) exit 1
-			exit 0
+			for (chain in expected_count)
+				if (actual_count[chain] != expected_count[chain]) exit 1
 		}
 	'
 }
+
+# EQoS takes the same lock across its bind_rate write and UCI update.
+turboacc_bind_rate() (
+	local hnat_path="$1" rate
+	exec 7>/var/lock/hnat_bind_rate.lock || return 1
+	flock -x 7 || return 1
+	rate="$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate)"
+	rate="${rate:-30}"
+	if printf '11 %s\n' "$rate" > "$hnat_path/hnat_setting"; then
+		logger -p daemon.debug -t turboacc "hnat_bind_rate op=$$ result=applied" || :
+	else
+		logger -t turboacc "hnat_bind_rate op=$$ result=write_failed"
+		return 1
+	fi
+)
 
 start() (
 	local attempts=0
@@ -110,13 +151,12 @@ start() (
 			echo "$fastpath_mh_eth_hnat" > "$hnat_path/hook_toggle"
 
 			if [ "$fastpath_mh_eth_hnat" -eq "1" ]; then
-				local fastpath_mh_eth_hnat_v6 fastpath_mh_eth_hnat_macvlan fastpath_mh_eth_hnat_bind_rate
+				local fastpath_mh_eth_hnat_v6 fastpath_mh_eth_hnat_macvlan
 
 				config_get_bool "fastpath_mh_eth_hnat_v6" "config" "fastpath_mh_eth_hnat_v6" "1"
 				echo "8 $fastpath_mh_eth_hnat_v6" > "$hnat_path/hnat_setting"
 
-				config_get "fastpath_mh_eth_hnat_bind_rate" "config" "fastpath_mh_eth_hnat_bind_rate" "30"
-				echo "11 $fastpath_mh_eth_hnat_bind_rate" > "$hnat_path/hnat_setting"
+				turboacc_bind_rate "$hnat_path" || return 1
 
 				config_get_bool "fastpath_mh_eth_hnat_macvlan" "config" "fastpath_mh_eth_hnat_macvlan" "0"
 				echo "12 $fastpath_mh_eth_hnat_macvlan" > "$hnat_path/hnat_setting"
@@ -129,7 +169,7 @@ start() (
 	config_get "fullcone" "config" "fullcone" "0"
 	cur_fullcone="$(uci -q get "firewall.@defaults[0].fullcone")"
 	if [ "$cur_fullcone" != "$fullcone" ]; then
-		: > "$pending" || return 1
+		echo config > "$pending" || return 1
 		uci -q set "firewall.@defaults[0].fullcone"="$fullcone" || return 1
 	fi
 
@@ -137,11 +177,18 @@ start() (
 	config_get "tcpcca" "config" "tcpcca" "cubic"
 	sysctl -w net.ipv4.tcp_congestion_control="$tcpcca" >/dev/null 2>&1
 
+	if [ ! -f "$pending" ] && ! firewall_nat_applied; then
+		echo runtime > "$pending" || return 1
+		logger -p daemon.debug -t turboacc "nat op=$$ phase=verify result=drift_or_unavailable"
+	fi
+
 	if [ -f "$pending" ]; then
-		uci -q commit "firewall" || return 1
+		if [ "$(cat "$pending")" != runtime ]; then
+			uci -q commit "firewall" || return 1
+		fi
 		# fw3 can return success even when the NAT table commit fails.
 		if /etc/init.d/firewall reload >/dev/null 2>&1 9>&- && firewall_nat_applied; then
-			rm -f "$pending"
+			rm -f "$pending" || return 1
 			logger -t turboacc "firewall applied (fullcone=$fullcone)"
 		else
 			logger -t turboacc "firewall reload failed or NAT rules differ (fullcone=$fullcone), apply pending"

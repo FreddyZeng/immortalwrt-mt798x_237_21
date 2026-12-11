@@ -66,9 +66,24 @@ ip() {
 		"-4 route show default dev pppoe-wan2")
 			echo "default via 203.0.113.2 dev pppoe-wan2 proto static" ;;
 		"-4 route show default dev missing")
+			[ ! -f "$test_dir/route-discovery-fail" ] || return 7
 			return 0 ;;
+		"-4 rule show pref 24021 table 210")
+			[ ! -f "$test_dir/rule-query-fail" ] || return 5
+			[ ! -f "$test_dir/rule-del-fail" ] ||
+				echo '24021: from all fwmark 0x2000000/0xf000000 lookup 210'
+			;;
 		"-4 rule show pref "*)
 			return 0 ;;
+		"-4 -N route show table all exact default proto static")
+			[ ! -f "$test_dir/route-query-fail" ] || return 5
+			[ ! -f "$test_dir/route-del-fail" ] ||
+				echo 'default via 203.0.113.2 dev pppoe-wan2 table 210 proto static'
+			;;
+		"-4 route del default via 203.0.113.2 dev pppoe-wan2 proto static table 210")
+			echo "$*" >> "$test_dir/calls"
+			[ ! -f "$test_dir/route-del-fail" ]
+			;;
 		"-4 rule del "*)
 			echo "$*" >> "$test_dir/calls"
 			return 1 ;; # last deletion for this allocation
@@ -99,9 +114,46 @@ assert "-A PREROUTING -i br-lan -j eqos_wan" "$TEST_RULES"
 assert "-A eqos_wan -m mark --mark 0/0x0f000000 -s 192.0.2.8/32 -j MARK --set-xmark 0x02000000/0x0f000000" "$TEST_RULES"
 [ -f "$TEST_ATTACHED" ]
 
+touch "$test_dir/route-discovery-fail"
+if loadbalance pppoe-wan,missing "$test_dir/clients"; then
+	echo "FAIL: rejected FIB query was interpreted as a removed WAN" >&2
+	exit 1
+fi
+grep -q ' 210 ' "$test_dir/wan-routes"
+[ -f "$TEST_ATTACHED" ]
+rm -f "$test_dir/route-discovery-fail"
+
+# A01. Two failed deletions preserve the previous plan. A successful retry clears slot 210.
+touch "$test_dir/route-del-fail"
+for attempt in 1 2; do
+	if loadbalance pppoe-wan,missing "$test_dir/clients"; then
+		echo "FAIL: WAN removal acknowledged a surviving route on attempt $attempt" >&2
+		exit 1
+	fi
+	grep -q ' 210 ' "$test_dir/wan-routes"
+	[ ! -f "$TEST_ATTACHED" ]
+done
+touch "$test_dir/route-query-fail"
+if eqos_wan_rollback "$test_dir/wan-routes"; then
+	echo "FAIL: WAN rollback acknowledged a failed FIB dump" >&2
+	exit 1
+fi
+grep -q ' 210 ' "$test_dir/wan-routes"
+rm -f "$test_dir/route-query-fail" "$test_dir/route-del-fail"
+
+for fault in rule-query-fail rule-del-fail; do
+	touch "$test_dir/$fault"
+	if eqos_wan_rollback "$test_dir/wan-routes"; then
+		echo "FAIL: WAN rollback acknowledged fault $fault" >&2
+		exit 1
+	fi
+	grep -q ' 210 ' "$test_dir/wan-routes"
+	rm -f "$test_dir/$fault"
+done
+
 # 3. Remove one WAN: must detach (-D PREROUTING) then re-attach (-A PREROUTING)
 loadbalance pppoe-wan,missing "$test_dir/clients"
-assert "-4 route del default proto static table 210" "$test_dir/calls"
+assert "-4 route del default via 203.0.113.2 dev pppoe-wan2 proto static table 210" "$test_dir/calls"
 assert "-D PREROUTING -i br-lan -j eqos_wan" "$TEST_RULES"
 [ "$(wc -l < "$test_dir/wan-routes")" -eq 1 ]
 [ -f "$TEST_ATTACHED" ]
@@ -113,7 +165,7 @@ if eqos_wan_rollback "$test_dir/wan-routes"; then
 	echo "FAIL: eqos_wan_rollback must fail when iptables-restore fails" >&2
 	exit 1
 fi
-assert "-4 route del default proto static table 200" "$test_dir/calls"
+assert "-4 route del default dev pppoe-wan proto static table 200" "$test_dir/calls"
 [ -s "$test_dir/wan-routes" ] || { echo "FAIL: wan-routes must remain non-empty when iptables detach failed" >&2; exit 1; }
 rm -f "$TEST_RESTORE_FAIL"
 
@@ -129,7 +181,7 @@ loadbalance pppoe-wan "$test_dir/clients"
 loadbalance "" "$test_dir/clients"
 [ ! -s "$test_dir/wan-routes" ]
 [ ! -f "$TEST_ATTACHED" ]
-assert "-4 route del default proto static table 200" "$test_dir/calls"
+assert "-4 route del default dev pppoe-wan proto static table 200" "$test_dir/calls"
 
 # 7. eqos-policy.sh 256-entry kernel parameter cap
 : > "$test_dir/clients-256"
@@ -198,9 +250,76 @@ if firewall_nat_applied 9>/dev/null; then
 	exit 1
 fi
 
+# A03. Identical chain/target/mode with a different source is not an ACK.
+printf '%s\n' 'iptables -t nat -A zone_wan_postrouting -s 192.0.2.0/24 -j MASQUERADE' > "$TEST_FW3_OUT"
+printf '%s\n' '-A zone_wan_postrouting -s 198.51.100.0/24 -j MASQUERADE' > "$TEST_IPTSAVE_OUT"
+if firewall_nat_applied 9>/dev/null; then
+	echo "FAIL: turboacc acknowledged a different NAT source scope" >&2
+	exit 1
+fi
+
+# fw3 prints dotted masks, while iptables-save prints CIDR prefixes.
+printf '%s\n' 'iptables -t nat -A zone_wan_postrouting ! -s 192.0.2.0/255.255.255.0 -d 198.51.100.1/255.255.255.255 -j MASQUERADE' > "$TEST_FW3_OUT"
+printf '%s\n' '-A zone_wan_postrouting ! -s 192.0.2.0/24 -d 198.51.100.1/32 -j MASQUERADE' > "$TEST_IPTSAVE_OUT"
+firewall_nat_applied 9>/dev/null
+
+printf '%s\n' 'iptables -t nat -A zone_wan_postrouting -s 192.0.2.0/24 -j FULLCONENAT' > "$TEST_FW3_OUT"
+printf '%s\n' '-A zone_wan_postrouting -j MASQUERADE' '-A zone_wan_postrouting -s 192.0.2.0/24 -j FULLCONENAT' > "$TEST_IPTSAVE_OUT"
+if firewall_nat_applied 9>/dev/null; then
+	echo "FAIL: catch-all MASQUERADE shadowed fw3 FULLCONENAT but returned success" >&2
+	exit 1
+fi
+
 # 9c. fullcone=2 applied + third-party plain MASQUERADE MUST PASS
 printf '%s\n' 'iptables -t nat -A zone_wan_postrouting -j MASQUERADE --mode fullcone' > "$TEST_FW3_OUT"
 printf '%s\n%s\n' '-A zone_wan_postrouting -j MASQUERADE --mode fullcone' '-A zone_docker_postrouting -j MASQUERADE' > "$TEST_IPTSAVE_OUT"
 firewall_nat_applied 9>/dev/null || { echo "FAIL: turboacc should tolerate third-party plain MASQUERADE" >&2; exit 1; }
+
+# A03. Even with identical UCI and no pending file, repair runtime drift.
+sed -e "s|/var/lock|$test_dir/turbo-lock|g" \
+	-e "s|/var/run|$test_dir/turbo-run|g" \
+	-e "s|/etc/init.d/firewall|$test_dir/firewall|g" \
+	"$ROOT/package/mtk/applications/luci-app-turboacc-mtk/root/etc/init.d/turboacc" > "$test_dir/turbo-init"
+. "$test_dir/turbo-init"
+config_load() { :; }
+config_get() {
+	case "$1" in
+		fullcone) fullcone=2 ;;
+		tcpcca) tcpcca=cubic ;;
+		fastpath) fastpath= ;;
+	esac
+}
+flock() { :; }
+sysctl() { :; }
+logger() { :; }
+lsmod() { :; }
+uci() {
+	case "$2" in
+		get) echo 2 ;;
+		*) printf '%s\n' "$*" >> "$test_dir/turbo-uci-writes" ;;
+	esac
+}
+cat > "$test_dir/firewall" <<'FWEVENT'
+#!/bin/sh
+printf '%s\n' "$1" >> "$TEST_IPTSAVE_OUT.reloads"
+[ -f "$TEST_IPTSAVE_OUT.allow-reload" ] || exit 7
+sed 's/^iptables -t nat //' "$TEST_FW3_OUT" > "$TEST_IPTSAVE_OUT"
+FWEVENT
+chmod +x "$test_dir/firewall"
+printf '%s\n' '-A zone_wan_postrouting -j MASQUERADE' > "$TEST_IPTSAVE_OUT"
+for attempt in 1 2; do
+	if start; then
+		echo "FAIL: TurboACC start acknowledged unverified runtime drift" >&2
+		exit 1
+	fi
+	[ -f "$test_dir/turbo-run/turboacc-firewall.pending" ]
+done
+touch "$TEST_IPTSAVE_OUT.allow-reload"
+start
+[ ! -f "$test_dir/turbo-run/turboacc-firewall.pending" ]
+[ ! -f "$test_dir/turbo-uci-writes" ]
+[ "$(wc -l < "$TEST_IPTSAVE_OUT.reloads")" -eq 3 ]
+start
+[ "$(wc -l < "$TEST_IPTSAVE_OUT.reloads")" -eq 3 ]
 
 echo "PASS: WAN route, rollback, iptables-restore 1.8.7 CLI, 256-cap, mosdns YAML/IPv6, and turboacc fullcone=2 checks"

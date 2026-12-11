@@ -10,9 +10,9 @@ function index()
 end
 
 function set_nlbw()
-	if nixio.fs.access("/var/run/onsetnlbw") then
-		nixio.fs.writefile("/var/run/onsetnlbw", "1")
-	elseif nixio.fs.access("/usr/share/onliner/setnlbw.sh") then
+	-- The script serializes renewal with owner exit. A file alone cannot
+	-- tell us whether a watchdog is still alive.
+	if nixio.fs.access("/usr/share/onliner/setnlbw.sh") then
 		sys.call("/usr/share/onliner/setnlbw.sh >/dev/null 2>&1 &")
 	end
 	luci.http.prepare_content("application/json")

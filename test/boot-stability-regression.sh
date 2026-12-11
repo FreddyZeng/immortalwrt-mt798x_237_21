@@ -101,8 +101,12 @@ contains 'EQOS_LOCK:=/var/lock/eqos_init.lock' "$EQOS_INIT" "eqos init must seri
 contains 'flock -xn 8' "$EQOS_INIT" "eqos init must use BusyBox-compatible flock -xn loop"
 absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock -w"
 
-# 8. v2ray-geodata Makefile zero-$ sha256sum verification (no Make eval double-expansion)
-contains "grep -oE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum" "$V2RAY_GEO_MK" "v2ray-geodata Makefile must validate 64-hex geoip sha256sum without Make \$ expansion"
+# 8. Pinned downloads and offline cache verification.
+for kind in GEOIP GEOSITE; do
+	grep -Eq "^${kind}_HASH:=[a-f0-9]{64}$" "$V2RAY_GEO_MK" || fail "missing pinned $kind checksum"
+done
+absent 'latest/download' "$V2RAY_GEO_MK" "geodata must use a pinned release"
+absent 'curl ' "$V2RAY_GEO_MK" "geodata must use the download cache"
 contains '| sha256sum -c -' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must verify checksums with sha256sum -c -"
 absent '$$(sha256sum' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must not rely on Make eval double-expanded \$\$(sha256sum)"
 absent 'PKG_LICENSE_FILES:=LICENSE' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must not reference nonexistent LICENSE file"

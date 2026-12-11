@@ -1,0 +1,55 @@
+Validate the ingress block supplied with a qdisc delete request under RTNL.
+Ingress qdiscs all use handle ffff:, so kind and handle are insufficient
+when the ingress qdisc is replaced between inspection and deletion.
+
+Set the alias during link creation and validate it during deletion under RTNL.
+
+--- a/net/sched/sch_api.c
++++ b/net/sched/sch_api.c
+@@ -1485,7 +1485,13 @@ static int tc_get_qdisc(struct sk_buff *s
+ 		return -EINVAL;
+ 	}
+ 
+ 	if (n->nlmsg_type == RTM_DELQDISC) {
++		if (tca[TCA_INGRESS_BLOCK] &&
++		    (!q->ops->ingress_block_get ||
++		     q->ops->ingress_block_get(q) != nla_get_u32(tca[TCA_INGRESS_BLOCK]))) {
++			NL_SET_ERR_MSG(extack, "Ingress block does not match target qdisc");
++			return -EINVAL;
++		}
+ 		if (!clid) {
+ 			NL_SET_ERR_MSG(extack, "Classid cannot be zero");
+ 			return -EINVAL;
+--- a/net/core/rtnetlink.c
++++ b/net/core/rtnetlink.c
+@@ -2733,6 +2733,17 @@ static int rtnl_dellink(struct sk_buff *s
+ 		goto out;
+ 	}
+ 
++	if (tb[IFLA_IFALIAS]) {
++		char alias[IFALIASZ];
++
++		if (dev_get_alias(dev, alias, sizeof(alias)) <= 0 ||
++		    nla_strcmp(tb[IFLA_IFALIAS], alias)) {
++			NL_SET_ERR_MSG(extack, "Interface alias does not match delete target");
++			err = -EINVAL;
++			goto out;
++		}
++	}
++
+ 	err = rtnl_delete_link(dev);
+ 
+ out:
+@@ -3059,6 +3070,12 @@ static int __rtnl_newlink(struct sk_buff
+ 			goto out;
+ 		}
+ 	}
++	if (tb[IFLA_IFALIAS]) {
++		err = dev_set_alias(dev, nla_data(tb[IFLA_IFALIAS]),
++				    nla_len(tb[IFLA_IFALIAS]));
++		if (err < 0)
++			goto out_unregister;
++	}
+ 	err = rtnl_configure_link(dev, ifm);
+ 	if (err < 0)
+ 		goto out_unregister;

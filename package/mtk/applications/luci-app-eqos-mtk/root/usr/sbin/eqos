@@ -115,6 +115,43 @@ cleanup_ipv6_mac_rules() {
     fi
 }
 
+# Keep the runtime write and persisted setting ordered against TurboACC.
+eqos_bind_rate() (
+    local rate="$1" current expected delta config="/etc/config/turboacc"
+    local option=config.fastpath_mh_eth_hnat_bind_rate
+    mkdir -p /var/lock || return 1
+    exec 7>/var/lock/hnat_bind_rate.lock || return 1
+    flock -x 7 || return 1
+    if [ -e "$config" ]; then
+        # UCI's absolute-file syntax bypasses delta loading and saving.
+        # Setting an option on that path writes only the persisted file.
+        if ! uci -q get "$config.config" >/dev/null ||
+           ! delta="$(uci -q changes turboacc)" || [ -n "$delta" ]; then
+            logger -t eqos "hnat_bind_rate op=$$ result=config_unavailable_or_staged"
+            return 1
+        fi
+        current="$(uci -q get "$config.$option")"
+        expected="$rate"
+        if [ "$rate" = 30 ] && [ -n "$current" ] && [ "$current" != 5 ]; then
+            expected="$current"
+        fi
+        if [ "$current" != "$expected" ]; then
+            if ! uci -q set "$config.$option=$expected" ||
+               ! current="$(uci -q get "$config.$option")" || [ "$current" != "$expected" ]; then
+                logger -t eqos "hnat_bind_rate op=$$ result=config_failed"
+                return 1
+            fi
+        fi
+        rate="$expected"
+    fi
+    if printf '11 %s\n' "$rate" > "$HNAT_DEBUGFS/hnat_setting"; then
+        logger -p daemon.debug -t eqos "hnat_bind_rate op=$$ result=applied" || :
+    else
+        logger -t eqos "hnat_bind_rate op=$$ result=write_failed"
+        return 1
+    fi
+)
+
 stop_queues() {
     if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
         while ip6tables -t mangle -D FORWARD -j eqos 2>/dev/null; do :; done
@@ -131,13 +168,7 @@ stop_queues() {
         sed -i '/\/etc\/init.d\/eqos start/d' "$firewall_user"
     fi
     echo "10 0" > "$HNAT_DEBUGFS/hnat_setting" || rc=1
-    echo "11 30" > "$HNAT_DEBUGFS/hnat_setting" || rc=1
-    if command -v uci >/dev/null 2>&1; then
-        if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate 2>/dev/null)" = "5" ]; then
-            uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="30"
-            uci -q commit "turboacc"
-        fi
-    fi
+    eqos_bind_rate 30 || rc=1
     for i in $(seq 0 31); do
         echo 0 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq$i" || rc=1
     done
@@ -208,12 +239,8 @@ start_queues() {
     # Q63: Rate-limited download WRR → sch3 (CS1 Bulk, lower priority than VIP/game)
     echo 3 0 0 0 0 4 4 > "$HNAT_DEBUGFS/qdma_txq63" || return 1
 
-    echo "11 5" > "$HNAT_DEBUGFS/hnat_setting" || return 1
+    eqos_bind_rate 5 || return 1
     if command -v uci >/dev/null 2>&1; then
-        if [ "$(uci -q get turboacc.config.fastpath_mh_eth_hnat_bind_rate 2>/dev/null)" != "5" ]; then
-            uci -q set "turboacc.config.fastpath_mh_eth_hnat_bind_rate"="5"
-            uci -q commit "turboacc"
-        fi
         if [ "$(uci -q get firewall.eqos.path 2>/dev/null)" != "/usr/share/eqos/firewall.include" ] ||
            [ "$(uci -q get firewall.eqos.reload 2>/dev/null)" != "1" ]; then
             uci -q batch <<-EOF >/dev/null

@@ -39,13 +39,28 @@ echo 0 > /proc/sys/net/bridge/bridge-nf-call-ip6tables
 echo 0 > /proc/sys/net/bridge/bridge-nf-filter-pppoe-tagged
 echo 0 > /proc/sys/net/bridge/bridge-nf-filter-vlan-tagged
 echo 0 > /proc/sys/net/bridge/bridge-nf-pass-vlan-input-dev
-# Never shrink socket buffer caps below values already configured in /etc/sysctl.conf
-if [ "$(cat /proc/sys/net/core/rmem_max 2>/dev/null || echo 0)" -lt 1035876 ] 2>/dev/null; then
-	echo 1035876 > /proc/sys/net/core/rmem_max
-fi
-if [ "$(cat /proc/sys/net/core/wmem_max 2>/dev/null || echo 0)" -lt 1035876 ] 2>/dev/null; then
-	echo 1035876 > /proc/sys/net/core/wmem_max
-fi
+# Coordinate with the boot and reload sysctl service. Scope the lock to
+# the two read/compare/write operations so it cannot survive HNAT setup.
+(
+	if ! mkdir -p /var/lock || ! { exec 9>/var/lock/sysctl-net-core-buffers.lock; } || ! flock -w 15 9; then
+		logger -p daemon.warning -t mtkhqos_util "phase=socket_buffers result=lock_failed"
+		exit 1
+	fi
+	for key in rmem_max wmem_max; do
+		path="/proc/sys/net/core/$key"
+		if ! read -r cap < "$path"; then
+			logger -p daemon.warning -t mtkhqos_util "phase=socket_buffers key=$key result=read_failed"
+			continue
+		fi
+		if [ "$cap" -lt 1035876 ] 2>/dev/null; then
+			if echo 1035876 > "$path"; then
+				logger -p daemon.debug -t mtkhqos_util "phase=socket_buffers key=$key result=raised"
+			else
+				logger -p daemon.warning -t mtkhqos_util "phase=socket_buffers key=$key result=write_failed"
+			fi
+		fi
+	done
+)
 if [ ! -d $hqos_path ]; then
 	modprobe mtkhnat
 	if [ "$?" != "0" ]; then

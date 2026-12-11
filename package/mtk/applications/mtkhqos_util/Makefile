@@ -16,6 +16,7 @@ include $(INCLUDE_DIR)/package.mk
 define Package/mtkhqos_util
   SECTION:=MTK Properties
   CATEGORY:=MTK Properties
+  DEPENDS:=+flock
   TITLE:=mtk hqos utility
   VERSION:=$(PKG_RELEASE)-$(REVISION)
   SUBMENU:=Applications

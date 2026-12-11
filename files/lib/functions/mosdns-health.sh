@@ -24,10 +24,17 @@ mosdns_dns_port() {
 }
 
 mosdns_dns_ready() {
-	local port
+	local port redirect
 	port="$(mosdns_dns_port)"
-	netstat -lunp 2>/dev/null | awk -v port="$port" '
-		$1 ~ /^udp/ && $4 ~ (":" port "$") && $NF ~ /^[0-9]+\/mosdns$/ { found=1 }
+	redirect="$(uci -q get mosdns.config.redirect)"
+	[ ! -e /var/run/mosdns.redirect.pending ] || return 1
+	if [ "$redirect" = 1 ]; then
+		[ "$(cat /var/run/mosdns.redirect 2>/dev/null)" = "$port" ] || return 1
+	fi
+	netstat -lunp 2>/dev/null | awk -v port="$port" -v redirect="$redirect" '
+		$1 ~ /^udp/ && $4 ~ (":" port "$") && $NF ~ /^[0-9]+\/mosdns$/ {
+			if (redirect != 1 || $4 ~ /^(127\.0\.0\.1|0\.0\.0\.0|::|\[::\]|\*):/) found=1
+		}
 		END { exit !found }
 	'
 }
@@ -37,8 +44,17 @@ mosdns_recover() (
 	mkdir -p /var/lock
 	exec 1000>/var/lock/procd_mosdns.lock
 	flock -xn 1000 || return 0
-	[ "$(uci -q get mosdns.config.enabled)" = 1 ] || return 0
+	case "$(uci -q get mosdns.config.enabled)" in
+		1) ;;
+		0)
+			[ -e /var/run/mosdns.redirect.pending ] || return 0
+			logger -t mosdns-init "recovery: retrying pending disable"
+			/etc/init.d/mosdns stop
+			return $?
+			;;
+		*) return 0 ;;
+	esac
 	mosdns_dns_ready && return 0
-	logger -t mosdns-init "recovery: DNS socket is missing on :$(mosdns_dns_port)"
+	logger -t mosdns-init "recovery: listener or redirect is not ready on :$(mosdns_dns_port)"
 	/etc/init.d/mosdns restart
 )

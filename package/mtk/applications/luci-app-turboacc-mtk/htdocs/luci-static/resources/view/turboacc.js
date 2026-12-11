@@ -2,7 +2,6 @@
 
 'use strict';
 'require form';
-'require fs';
 'require poll';
 'require rpc';
 'require uci';
@@ -11,45 +10,88 @@
 var getSystemFeatures = rpc.declare({
 	object: 'luci.turboacc',
 	method: 'getSystemFeatures',
+	reject: true,
 	expect: { '': {} }
 });
 
 var getFastPathStat = rpc.declare({
 	object: 'luci.turboacc',
 	method: 'getFastPathStat',
+	reject: true,
 	expect: { '': {} }
 });
 
 var getFullConeStat = rpc.declare({
 	object: 'luci.turboacc',
 	method: 'getFullConeStat',
+	reject: true,
 	expect: { '': {} }
 });
 
 var getTCPCCAStat = rpc.declare({
 	object: 'luci.turboacc',
 	method: 'getTCPCCAStat',
+	reject: true,
 	expect: { '': {} }
 });
 
 var getMTKPPEStat = rpc.declare({
 	object: 'luci.turboacc',
 	method: 'getMTKPPEStat',
+	reject: true,
 	expect: { '': {} }
 });
 
 function getServiceStatus() {
 	return Promise.all([
-		L.resolveDefault(getFastPathStat(), {}),
-		L.resolveDefault(getFullConeStat(), {}),
-		L.resolveDefault(getTCPCCAStat(), {})
+		L.resolveDefault(getFastPathStat(), null),
+		L.resolveDefault(getFullConeStat(), null),
+		L.resolveDefault(getTCPCCAStat(), null)
 	]);
 }
 
-function getMTKPPEStatus() {
-	return Promise.all([
-		L.resolveDefault(getMTKPPEStat(), {})
-	]);
+function debugStatus(event, details) {
+	if (typeof console !== 'undefined' && typeof console.debug === 'function')
+		console.debug('turboacc ' + event, details || '');
+}
+
+function readSystemFeatures(attempt) {
+	var started = Date.now();
+
+	return Promise.resolve().then(getSystemFeatures).catch(function () {
+		return null;
+	}).then(function (features) {
+		if (features && typeof features.hasTCPCCA === 'string' && features.hasTCPCCA.trim()) {
+			if (attempt > 1)
+				debugStatus('capabilities recovered', { attempt: attempt, elapsedMs: Date.now() - started });
+			return features;
+		}
+
+		debugStatus('capabilities unavailable', { attempt: attempt, elapsedMs: Date.now() - started });
+		return attempt < 2 ? readSystemFeatures(attempt + 1) : null;
+	});
+}
+
+function readPPEStats() {
+	return Promise.resolve().then(getMTKPPEStat).catch(function () {
+		return null;
+	});
+}
+
+// The N60 driver exports a maximum of two PPEs. Apply a snapshot only
+// after all of its rows have been validated.
+function ppeCount(stats) {
+	if (!stats || !/^[0-2]$/.test(stats.PPE_NUM))
+		return null;
+
+	var count = Number(stats.PPE_NUM);
+	for (var i = 0; i < count; i++) {
+		var bound = stats['BIND_PPE' + i];
+		var total = stats['ALL_PPE' + i];
+		if (!/^\d+$/.test(bound) || !/^\d+$/.test(total) || Number(bound) > Number(total))
+			return null;
+	}
+	return count;
 }
 
 function progressbar(value, max, byte) {
@@ -69,7 +111,9 @@ function renderStatus(stats) {
 	var spanTemp = '<em><span style="color:%s"><strong>%s</strong></span></em>';
 	var renderHTML = [];
 	for (var stat of stats)
-		if (stat.type) {
+		if (stat == null) {
+			renderHTML.push(null);
+		} else if (stat.type) {
 			if (stat.type.includes(' / ')) {
 				var types = stat.type.split(' / ');
 				var inner = spanTemp.format('green', types[0]);
@@ -87,32 +131,33 @@ return view.extend({
 	load: function() {
 		return Promise.all([
 			uci.load('turboacc'),
-			L.resolveDefault(getSystemFeatures(), {}),
-			L.resolveDefault(getMTKPPEStat(), {})
+			readSystemFeatures(1),
+			readPPEStats()
 		]);
 	},
 
 	render: function(data) {
 		var m, s, o;
-		var features = data[1];
+		var capabilitiesReady = data[1] != null;
+		var features = data[1] || {};
+		var retireStatusPoll = null;
 		var ppe_stats = data[2];
 
 		m = new form.Map('turboacc', _('TurboACC settings'),
 			_('Open source flow offloading engine (fast path or hardware NAT).'));
 
+		if (!capabilitiesReady) {
+			m.readonly = true;
+			m.save = function () {
+				return Promise.reject(new Error(_('Unable to read acceleration capabilities. Reload the page to retry.')));
+			};
+		}
+
 		s = m.section(form.TypedSection);
 		s.anonymous = true;
 		s.render = function () {
-			poll.add(function () {
-				return L.resolveDefault(getServiceStatus()).then(function (res) {
-					var stats = renderStatus(res);
-					var tds = [ 'fastpath_state', 'fullcone_state', 'tcpcca_state' ];
-					for (var i in tds) {
-						var view = document.getElementById(tds[i]);
-						view.innerHTML = stats[i];
-					}
-				});
-			});
+			if (retireStatusPoll)
+				retireStatusPoll('rerender');
 
 			var acc_status = E('table', { 'class': 'table', 'width': '100%', 'cellspacing': '10' }, [
 				E('tr', {}, [
@@ -129,28 +174,122 @@ return view.extend({
 				])
 			]);
 
-			if (ppe_stats.hasOwnProperty('PPE_NUM')) {
-				poll.add(function () {
-					return L.resolveDefault(getMTKPPEStatus()).then(function (res) {
-						var ppe_num = parseInt(res[0].PPE_NUM);
-						for (var i=0; i<ppe_num; i++) {
-							var ppe_bar = document.getElementById(`ppe${i}_entry`);
-							ppe_bar.innerHTML = E('td', {},
-							progressbar(res[0][`BIND_PPE${i}`], res[0][`ALL_PPE${i}`])).innerHTML;
+			var missing = [];
+			var mounted = false;
+			var retired = false;
+			var ppeRows = [];
+			var ppeUnavailable = false;
+			var tds = [ 'fastpath_state', 'fullcone_state', 'tcpcca_state' ].map(function (id) {
+				return acc_status.querySelector('#' + id);
+			});
+
+			function retire(reason) {
+				if (retired)
+					return;
+				retired = true;
+				lifecycle.disconnect();
+				poll.remove(refreshStatus);
+				poll.remove(refreshPPE);
+				debugStatus('poll retired', reason);
+			}
+
+			function isCurrent() {
+				if (retired)
+					return false;
+				if (document.body.contains(acc_status)) {
+					mounted = true;
+					return true;
+				}
+				if (mounted)
+					retire('detached');
+				return false;
+			}
+
+			function refreshStatus() {
+				if (!isCurrent())
+					return;
+				return getServiceStatus().then(function (response) {
+					if (!isCurrent())
+						return;
+					var stats = renderStatus(response);
+					tds.forEach(function (cell, i) {
+						if (stats[i] == null) {
+							if (!missing[i])
+								debugStatus('status unavailable', { index: i });
+							missing[i] = true;
+							return;
 						}
+						if (missing[i])
+							debugStatus('status recovered', { index: i });
+						missing[i] = false;
+						cell.innerHTML = stats[i];
 					});
-				}, 3);
+				});
+			}
 
-				var ppe_num = parseInt(ppe_stats.PPE_NUM);
-
-				for (var i=0; i<ppe_num; i++) {
-					acc_status.appendChild(E('tr', {}, [
-						E('td', { 'width': '33%' }, `PPE${i} ` + _('Bind Entrys')),
-						E('td', {'id': `ppe${i}_entry` },
-						progressbar(ppe_stats[`BIND_PPE${i}`], ppe_stats[`ALL_PPE${i}`]))
-					]));
+			function showPPE(stats, elapsedMs) {
+				var count = ppeCount(stats);
+				if (count == null) {
+					if (!ppeUnavailable)
+						debugStatus('ppe unavailable', { elapsedMs: elapsedMs });
+					ppeUnavailable = true;
+					return;
+				}
+				if (ppeUnavailable) {
+					debugStatus('ppe recovered', { elapsedMs: elapsedMs });
+					ppeUnavailable = false;
+				}
+				if (ppeRows.length !== count)
+					debugStatus('ppe row count changed', { from: ppeRows.length, to: count });
+				while (ppeRows.length > count)
+					acc_status.removeChild(ppeRows.pop());
+				for (var i = 0; i < count; i++) {
+					var bar = progressbar(stats['BIND_PPE' + i], stats['ALL_PPE' + i]);
+					if (i >= ppeRows.length) {
+						var row = E('tr', {}, [
+							E('td', { 'width': '33%' }, 'PPE' + i + ' ' + _('Bind Entrys')),
+							E('td', { 'id': 'ppe' + i + '_entry' }, bar)
+						]);
+						ppeRows.push(acc_status.appendChild(row));
+					} else {
+						var cell = ppeRows[i].querySelector('#ppe' + i + '_entry');
+						cell.innerHTML = '';
+						cell.appendChild(bar);
+					}
 				}
 			}
+
+			function refreshPPE() {
+				if (!isCurrent())
+					return;
+				var started = Date.now();
+				return readPPEStats().then(function (stats) {
+					if (isCurrent())
+						showPPE(stats, Date.now() - started);
+				});
+			}
+
+			// A view can mount and detach between ticks. The removal records
+			// cover that interval without interpreting an initial detached
+			// render as navigation away.
+			var lifecycle = new MutationObserver(function (records) {
+				if (isCurrent() || retired)
+					return;
+
+				for (var record of records) {
+					for (var node of record.removedNodes) {
+						if (node.contains(acc_status)) {
+							retire('detached');
+							return;
+						}
+					}
+				}
+			});
+			lifecycle.observe(document.body, { childList: true, subtree: true });
+			retireStatusPoll = retire;
+			showPPE(ppe_stats, 0);
+			poll.add(refreshStatus);
+			poll.add(refreshPPE, 3);
 
 			return E('fieldset', { 'class': 'cbi-section' }, [
 				E('legend', {}, _('Acceleration Status')),
@@ -178,6 +317,11 @@ return view.extend({
 			o.value('shortcut_fe_cm', _('SFE connection manager'));
 		if (features.hasMEDIATEKHNAT)
 			o.value('mediatek_hnat', _('MediaTek HNAT'));
+		if (!capabilitiesReady) {
+			var configuredFastPath = uci.get('turboacc', 'config', 'fastpath');
+			if (configuredFastPath && configuredFastPath !== 'disabled')
+				o.value(configuredFastPath);
+		}
 		o.default = 'disabled';
 		o.rmempty = false;
 		o.onchange = function(ev, section_id, value) {
@@ -256,11 +400,19 @@ return view.extend({
 
 		o = s.option(form.ListValue, 'tcpcca', _('TCP CCA'),
 			_('TCP congestion control algorithm.'));
-		for (var i of features.hasTCPCCA.split(' ').sort())
+		var algorithms = capabilitiesReady ? features.hasTCPCCA.trim().split(/\s+/).sort() :
+			[ uci.get('turboacc', 'config', 'tcpcca') || 'cubic' ];
+		for (var i of algorithms)
 			o.value(i);
 		o.default = 'cubic';
 		o.rmempty = false;
 
-		return m.render();
+		return Promise.resolve().then(function () {
+			return m.render();
+		}).catch(function (error) {
+			if (retireStatusPoll)
+				retireStatusPoll('render failed');
+			throw error;
+		});
 	}
 });

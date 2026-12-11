@@ -6,6 +6,9 @@
 
 : "${EQOS_STATE:=/var/run/eqos}"
 EQOS_IFB_DEV="ifb4eqos"
+EQOS_IFB_ALIAS="eqos:upload"
+EQOS_TC_INGRESS_BLOCK=578370
+: "${EQOS_NET_SYSFS:=/sys/class/net}"
 EQOS_TC_STATE="$EQOS_STATE/tc-active"
 
 eqos_tc_log() {
@@ -359,28 +362,75 @@ eqos_tc_clients_has_limited() {
 	awk '($1 != "-" || $5 != "-") && $4 == "limited" && ($2 + 0 > 0 || $3 + 0 > 0) { found = 1; exit } END { exit !found }' "$clients_file"
 }
 
-eqos_tc_is_owned_root() {
-	local dev="$1" qdisc_out="" class_out=""
+# Returns 0 for our qdisc, 1 for absent/foreign, and 2 for a failed query.
+eqos_tc_qdisc_owned() {
+	local kind="$1" dev="$2" qdisc_out pattern
 	eqos_tc_valid_dev_name "$dev" || return 1
-	command -v tc >/dev/null 2>&1 || return 1
-	qdisc_out="$(tc qdisc show dev "$dev" 2>/dev/null)" || return 1
-	# Verify root qdisc is handle 1: HTB with default 1 (never touch SQM cake or unrelated qdiscs).
-	printf '%s\n' "$qdisc_out" | grep -Eq '^qdisc htb 1: root .*default (0x)?1( |$)' || return 1
-	# Secondary ownership check: eqos r2q 100 signature or eqos 1:1 bypass class rate.
-	if printf '%s\n' "$qdisc_out" | grep -Eq '^qdisc htb 1: root .*r2q 100 default (0x)?1( |$)'; then
-		return 0
-	fi
-	class_out="$(tc class show dev "$dev" classid 1:1 2>/dev/null || true)"
-	if printf '%s\n' "$class_out" | grep -Eq 'rate (2500Mbit|2\.5Gbit|2500000Kbit|10000Mbit|10Gbit)( |$)'; then
-		return 0
-	fi
+	[ -d "$EQOS_NET_SYSFS/$dev" ] || return 1
+	qdisc_out="$(tc qdisc show dev "$dev" 2>/dev/null)" || return 2
+	case "$kind" in
+		root) pattern='^qdisc htb e051: root( |$)' ;;
+		ingress) pattern="^qdisc ingress ffff: .*ingress_block $EQOS_TC_INGRESS_BLOCK( |$)" ;;
+	esac
+	printf '%s\n' "$qdisc_out" | grep -Eq "$pattern"
+}
+
+eqos_tc_delete_owned_qdisc() {
+	local kind="$1" dev="$2" rc=0
+	eqos_tc_qdisc_owned "$kind" "$dev" || rc=$?
+	case "$rc" in
+		1) return 0 ;;
+		0)
+			case "$kind" in
+				root) set -- root handle e051: htb ;;
+				ingress) set -- ingress_block "$EQOS_TC_INGRESS_BLOCK" ingress ;;
+			esac
+			# RTNL validates the handle/kind and, for ingress, the block ID.
+			if tc qdisc del dev "$dev" "$@" 2>/dev/null; then
+				eqos_tc_log "tc_cleanup op=$$ kind=$kind dev=$dev result=removed"
+				return 0
+			fi
+			rc=0
+			eqos_tc_qdisc_owned "$kind" "$dev" || rc=$?
+			if [ "$rc" = 1 ]; then
+				eqos_tc_log "tc_cleanup op=$$ kind=$kind dev=$dev result=ownership_changed"
+				return 0
+			fi
+			;;
+	esac
+	eqos_tc_log "tc_cleanup op=$$ kind=$kind dev=$dev result=failed query_rc=$rc"
 	return 1
 }
 
-eqos_tc_has_orphan_root() {
-	local cur_lan_dev=""
-	cur_lan_dev="$(eqos_tc_lan_dev 2>/dev/null || true)"
-	[ -n "$cur_lan_dev" ] && eqos_tc_is_owned_root "$cur_lan_dev"
+eqos_tc_has_orphan_qdisc() {
+	local dev
+	dev="$(eqos_tc_lan_dev 2>/dev/null)" || return 1
+	eqos_tc_qdisc_owned root "$dev" || eqos_tc_qdisc_owned ingress "$dev"
+}
+
+eqos_tc_delete_owned_ifb() {
+	local alias
+	[ -d "$EQOS_NET_SYSFS/$EQOS_IFB_DEV" ] || return 0
+	if ! alias="$(cat "$EQOS_NET_SYSFS/$EQOS_IFB_DEV/ifalias" 2>/dev/null)"; then
+		eqos_tc_log "tc_cleanup op=$$ kind=ifb result=query_failed"
+		return 1
+	fi
+	if [ "$alias" != "$EQOS_IFB_ALIAS" ]; then
+		eqos_tc_log "tc_cleanup op=$$ kind=ifb result=foreign"
+		return 0
+	fi
+	if ip link del dev "$EQOS_IFB_DEV" alias "$EQOS_IFB_ALIAS" 2>/dev/null; then
+		eqos_tc_log "tc_cleanup op=$$ kind=ifb result=removed"
+		return 0
+	fi
+	[ ! -d "$EQOS_NET_SYSFS/$EQOS_IFB_DEV" ] && return 0
+	if alias="$(cat "$EQOS_NET_SYSFS/$EQOS_IFB_DEV/ifalias" 2>/dev/null)" &&
+	   [ "$alias" != "$EQOS_IFB_ALIAS" ]; then
+		eqos_tc_log "tc_cleanup op=$$ kind=ifb result=ownership_changed"
+		return 0
+	fi
+	eqos_tc_log "tc_cleanup op=$$ kind=ifb result=failed"
+	return 1
 }
 
 eqos_tc_write_state() {
@@ -398,50 +448,23 @@ EOF
 }
 
 eqos_tc_stop() {
-	local state_lan_dev="" state_has_dl="" state_has_ul=""
-	local state_valid=0 cur_lan_dev="" target_dev=""
+	local state_lan_dev="" cur_lan_dev="" target_dev rc=0
 
-	if [ -r "$EQOS_TC_STATE" ]; then
-		state_lan_dev="$(awk -F= '$1 == "lan_dev" { print $2; exit }' "$EQOS_TC_STATE")"
-		state_has_dl="$(awk -F= '$1 == "has_dl" { print $2; exit }' "$EQOS_TC_STATE")"
-		state_has_ul="$(awk -F= '$1 == "has_ul" { print $2; exit }' "$EQOS_TC_STATE")"
-		if eqos_tc_valid_dev_name "$state_lan_dev" &&
-		   { [ "$state_has_dl" = "0" ] || [ "$state_has_dl" = "1" ]; } &&
-		   { [ "$state_has_ul" = "0" ] || [ "$state_has_ul" = "1" ]; }; then
-			state_valid=1
-			if ip link show dev "$state_lan_dev" >/dev/null 2>&1; then
-				if [ "$state_has_dl" = "1" ]; then
-					tc qdisc del dev "$state_lan_dev" root 2>/dev/null || true
-				fi
-				if [ "$state_has_ul" = "1" ]; then
-					tc qdisc del dev "$state_lan_dev" ingress 2>/dev/null || true
-				fi
-			fi
-		fi
+	if [ -e "$EQOS_TC_STATE" ]; then
+		state_lan_dev="$(awk -F= '$1 == "lan_dev" { print $2; exit }' "$EQOS_TC_STATE")" || return 1
 	fi
+	cur_lan_dev="$(eqos_tc_lan_dev 2>/dev/null || true)"
+	for target_dev in "$state_lan_dev" "$cur_lan_dev"; do
+		eqos_tc_valid_dev_name "$target_dev" || continue
+		eqos_tc_delete_owned_qdisc ingress "$target_dev" || rc=1
+		eqos_tc_delete_owned_qdisc root "$target_dev" || rc=1
+		[ "$target_dev" != "$cur_lan_dev" ] || break
+	done
 
-	if [ "$state_valid" != "1" ]; then
-		cur_lan_dev="$(eqos_tc_lan_dev 2>/dev/null || true)"
-		for target_dev in "$state_lan_dev" "$cur_lan_dev"; do
-			eqos_tc_valid_dev_name "$target_dev" || continue
-			ip link show dev "$target_dev" >/dev/null 2>&1 || continue
-			if eqos_tc_is_owned_root "$target_dev"; then
-				tc qdisc del dev "$target_dev" root 2>/dev/null || true
-			fi
-			if tc filter show dev "$target_dev" parent ffff: 2>/dev/null | grep -qF "$EQOS_IFB_DEV"; then
-				tc qdisc del dev "$target_dev" ingress 2>/dev/null || true
-			fi
-			[ "$target_dev" != "$cur_lan_dev" ] || break
-		done
-	fi
-
-	if ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1; then
-		tc qdisc del dev "$EQOS_IFB_DEV" root 2>/dev/null || true
-		ip link del dev "$EQOS_IFB_DEV" 2>/dev/null || true
-	fi
-
+	# Retain the redirect target and retry state if ingress could not be detached.
+	[ "$rc" = 0 ] || return "$rc"
+	eqos_tc_delete_owned_ifb || return 1
 	rm -f "$EQOS_TC_STATE" "$EQOS_TC_STATE.tmp" "$EQOS_TC_STATE.tmp".* "$EQOS_STATE/tc-entries" "$EQOS_STATE/tc-batch"
-	return 0
 }
 
 eqos_tc_apply() {
@@ -453,8 +476,8 @@ eqos_tc_apply() {
 	local has_dl=0 has_ul=0 dl_count=0 ul_count=0
 	local idx cid ip dl up mac
 
-	# Always tear down previous eqos TC state first for idempotent reloads.
-	eqos_tc_stop
+	# Tear down previous EQoS TC state before installing another policy.
+	eqos_tc_stop || return 1
 
 	if [ "$lan_tc_enabled" != "1" ]; then
 		return 0
@@ -597,38 +620,36 @@ eqos_tc_apply() {
 	root_quantum=60000
 	[ "$quantum" -gt "$root_quantum" ] && root_quantum="$quantum"
 
+	# Record the target before touching TC, including for a partial installation.
+	eqos_tc_write_state "$lan_dev" "$has_dl" "$has_ul" 0 0 || return 1
+
+	# Each chain priority belongs to one protocol. Bypasses precede limits.
+	eqos_tc_log "tc_install op=$$ dev=$lan_dev bypass_v4=1 bypass_v6=2 limit_v4=3 limit_v6=4 dl=$dl_count ul=$ul_count"
 	# 1. Download direction (egress on br-lan root HTB) - attached only when has_dl=1.
 	if [ "$has_dl" = 1 ]; then
-		if ! tc qdisc add dev "$lan_dev" root handle 1: htb default 1 r2q 100; then
+		if ! tc qdisc add dev "$lan_dev" root handle e051: htb default 1 r2q 100; then
 			eqos_tc_log "failed to attach root HTB on $lan_dev"
 			eqos_tc_stop
 			return 1
 		fi
-		# Record root ownership immediately so any later failure rolls it back cleanly.
-		eqos_tc_write_state "$lan_dev" 1 0 0 0 || {
-			tc qdisc del dev "$lan_dev" root 2>/dev/null || true
-			eqos_tc_stop
-			return 1
-		}
-
 		{
 			if [ -n "$htb_mtu" ]; then
-				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit mtu %s quantum %s\n' "$lan_dev" "$htb_mtu" "$root_quantum"
+				printf 'class add dev %s parent e051: classid e051:1 htb rate 2500mbit ceil 2500mbit mtu %s quantum %s\n' "$lan_dev" "$htb_mtu" "$root_quantum"
 			else
-				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit quantum %s\n' "$lan_dev" "$root_quantum"
+				printf 'class add dev %s parent e051: classid e051:1 htb rate 2500mbit ceil 2500mbit quantum %s\n' "$lan_dev" "$root_quantum"
 			fi
-			printf 'qdisc add dev %s parent 1:1 handle 2: fq_codel\n' "$lan_dev"
+			printf 'qdisc add dev %s parent e051:1 handle 2: fq_codel\n' "$lan_dev"
 			for cidr in $subnets; do
-				printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip src %s flowid 1:1\n' "$lan_dev" "$cidr"
+				printf 'filter add dev %s parent e051: protocol ip prio 1 u32 match ip src %s flowid e051:1\n' "$lan_dev" "$cidr"
 			done
 			for bypass in 224.0.0.0/4 255.255.255.255/32 169.254.0.0/16; do
-				printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip dst %s flowid 1:1\n' "$lan_dev" "$bypass"
+				printf 'filter add dev %s parent e051: protocol ip prio 1 u32 match ip dst %s flowid e051:1\n' "$lan_dev" "$bypass"
 			done
 			for bypass in fe80::/10 fc00::/7 $subnets6; do
-				printf 'filter add dev %s parent 1: protocol ipv6 prio 1 u32 match ip6 src %s flowid 1:1\n' "$lan_dev" "$bypass"
+				printf 'filter add dev %s parent e051: protocol ipv6 prio 2 u32 match ip6 src %s flowid e051:1\n' "$lan_dev" "$bypass"
 			done
 			for bypass in ff00::/8 fe80::/10; do
-				printf 'filter add dev %s parent 1: protocol ipv6 prio 1 u32 match ip6 dst %s flowid 1:1\n' "$lan_dev" "$bypass"
+				printf 'filter add dev %s parent e051: protocol ipv6 prio 2 u32 match ip6 dst %s flowid e051:1\n' "$lan_dev" "$bypass"
 			done
 			idx=16
 			while read -r ip dl up mac; do
@@ -637,16 +658,16 @@ eqos_tc_apply() {
 				idx=$((idx + 1))
 				if [ -n "$htb_mtu" ]; then
 					burst=$((dl + dl / 4 + htb_mtu))
-					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit mtu %s burst %s cburst %s quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$htb_mtu" "$burst" "$burst" "$quantum"
+					printf 'class add dev %s parent e051: classid e051:%s htb rate %skbit ceil %skbit mtu %s burst %s cburst %s quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$htb_mtu" "$burst" "$burst" "$quantum"
 				else
-					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$quantum"
+					printf 'class add dev %s parent e051: classid e051:%s htb rate %skbit ceil %skbit quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$quantum"
 				fi
-				printf 'qdisc add dev %s parent 1:%s handle %s: fq_codel\n' "$lan_dev" "$cid" "$cid"
+				printf 'qdisc add dev %s parent e051:%s handle %s: fq_codel\n' "$lan_dev" "$cid" "$cid"
 				if [ "$ip" != "-" ]; then
-					printf 'filter add dev %s parent 1: protocol ip prio 2 u32 match ip dst %s/32 flowid 1:%s\n' "$lan_dev" "$ip" "$cid"
+					printf 'filter add dev %s parent e051: protocol ip prio 3 u32 match ip dst %s/32 flowid e051:%s\n' "$lan_dev" "$ip" "$cid"
 				fi
 				if [ -n "$mac" ] && [ "$mac" != "-" ]; then
-					printf 'filter add dev %s parent 1: protocol ipv6 prio 2 u32 match ether dst %s flowid 1:%s\n' "$lan_dev" "$mac" "$cid"
+					printf 'filter add dev %s parent e051: protocol ipv6 prio 4 u32 match ether dst %s flowid e051:%s\n' "$lan_dev" "$mac" "$cid"
 				fi
 			done < "$entries"
 		} > "$batch" || {
@@ -663,11 +684,11 @@ eqos_tc_apply() {
 
 	# 2. Upload direction (ifb4eqos HTB + selective br-lan ingress mirred) - only when has_ul=1.
 	if [ "$has_ul" = 1 ]; then
-		if ! ip link add name "$EQOS_IFB_DEV" type ifb 2>/dev/null; then
+		if ! ip link add name "$EQOS_IFB_DEV" alias "$EQOS_IFB_ALIAS" type ifb 2>/dev/null; then
 			if command -v modprobe >/dev/null 2>&1; then
 				modprobe ifb 2>/dev/null || true
 			fi
-			if ! ip link add name "$EQOS_IFB_DEV" type ifb; then
+			if ! ip link add name "$EQOS_IFB_DEV" alias "$EQOS_IFB_ALIAS" type ifb; then
 				eqos_tc_log "failed to create $EQOS_IFB_DEV"
 				eqos_tc_stop
 				return 1
@@ -690,13 +711,13 @@ eqos_tc_apply() {
 
 		# Build complete HTB tree + filters on ifb4eqos BEFORE enabling ingress redirect.
 		{
-			printf 'qdisc add dev %s root handle 1: htb default 1 r2q 100\n' "$EQOS_IFB_DEV"
+			printf 'qdisc add dev %s root handle e051: htb default 1 r2q 100\n' "$EQOS_IFB_DEV"
 			if [ -n "$htb_mtu" ]; then
-				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit mtu %s quantum %s\n' "$EQOS_IFB_DEV" "$htb_mtu" "$root_quantum"
+				printf 'class add dev %s parent e051: classid e051:1 htb rate 2500mbit ceil 2500mbit mtu %s quantum %s\n' "$EQOS_IFB_DEV" "$htb_mtu" "$root_quantum"
 			else
-				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit quantum %s\n' "$EQOS_IFB_DEV" "$root_quantum"
+				printf 'class add dev %s parent e051: classid e051:1 htb rate 2500mbit ceil 2500mbit quantum %s\n' "$EQOS_IFB_DEV" "$root_quantum"
 			fi
-			printf 'qdisc add dev %s parent 1:1 handle 2: fq_codel\n' "$EQOS_IFB_DEV"
+			printf 'qdisc add dev %s parent e051:1 handle 2: fq_codel\n' "$EQOS_IFB_DEV"
 			idx=16
 			while read -r ip dl up mac; do
 				[ -n "$ip" ] && [ "$up" -gt 0 ] || continue
@@ -704,16 +725,16 @@ eqos_tc_apply() {
 				idx=$((idx + 1))
 				if [ -n "$htb_mtu" ]; then
 					burst=$((up + up / 4 + htb_mtu))
-					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit mtu %s burst %s cburst %s quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$htb_mtu" "$burst" "$burst" "$quantum"
+					printf 'class add dev %s parent e051: classid e051:%s htb rate %skbit ceil %skbit mtu %s burst %s cburst %s quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$htb_mtu" "$burst" "$burst" "$quantum"
 				else
-					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$quantum"
+					printf 'class add dev %s parent e051: classid e051:%s htb rate %skbit ceil %skbit quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$quantum"
 				fi
-				printf 'qdisc add dev %s parent 1:%s handle %s: fq_codel\n' "$EQOS_IFB_DEV" "$cid" "$cid"
+				printf 'qdisc add dev %s parent e051:%s handle %s: fq_codel\n' "$EQOS_IFB_DEV" "$cid" "$cid"
 				if [ "$ip" != "-" ]; then
-					printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip src %s/32 flowid 1:%s\n' "$EQOS_IFB_DEV" "$ip" "$cid"
+					printf 'filter add dev %s parent e051: protocol ip prio 3 u32 match ip src %s/32 flowid e051:%s\n' "$EQOS_IFB_DEV" "$ip" "$cid"
 				fi
 				if [ -n "$mac" ] && [ "$mac" != "-" ]; then
-					printf 'filter add dev %s parent 1: protocol ipv6 prio 1 u32 match ether src %s flowid 1:%s\n' "$EQOS_IFB_DEV" "$mac" "$cid"
+					printf 'filter add dev %s parent e051: protocol ipv6 prio 4 u32 match ether src %s flowid e051:%s\n' "$EQOS_IFB_DEV" "$mac" "$cid"
 				fi
 			done < "$entries"
 		} > "$batch" || {
@@ -727,35 +748,28 @@ eqos_tc_apply() {
 			return 1
 		fi
 
-		if ! tc qdisc add dev "$lan_dev" handle ffff: ingress; then
+		if ! tc qdisc add dev "$lan_dev" ingress_block "$EQOS_TC_INGRESS_BLOCK" ingress; then
 			eqos_tc_log "failed to attach ingress qdisc on $lan_dev"
 			eqos_tc_stop
 			return 1
 		fi
-		# Record ingress ownership immediately before populating ingress filters.
-		eqos_tc_write_state "$lan_dev" "$has_dl" 1 0 0 || {
-			tc qdisc del dev "$lan_dev" ingress 2>/dev/null || true
-			eqos_tc_stop
-			return 1
-		}
-
 		{
 			for cidr in $subnets; do
-				printf 'filter add dev %s parent ffff: protocol ip prio 1 u32 match ip dst %s action ok\n' "$lan_dev" "$cidr"
+				printf 'filter add block %s protocol ip prio 1 u32 match ip dst %s action ok\n' "$EQOS_TC_INGRESS_BLOCK" "$cidr"
 			done
 			for bypass in 224.0.0.0/4 255.255.255.255/32 169.254.0.0/16; do
-				printf 'filter add dev %s parent ffff: protocol ip prio 1 u32 match ip dst %s action ok\n' "$lan_dev" "$bypass"
+				printf 'filter add block %s protocol ip prio 1 u32 match ip dst %s action ok\n' "$EQOS_TC_INGRESS_BLOCK" "$bypass"
 			done
 			for bypass in fe80::/10 fc00::/7 ff00::/8 $subnets6; do
-				printf 'filter add dev %s parent ffff: protocol ipv6 prio 1 u32 match ip6 dst %s action ok\n' "$lan_dev" "$bypass"
+				printf 'filter add block %s protocol ipv6 prio 2 u32 match ip6 dst %s action ok\n' "$EQOS_TC_INGRESS_BLOCK" "$bypass"
 			done
 			while read -r ip dl up mac; do
 				[ -n "$ip" ] && [ "$up" -gt 0 ] || continue
 				if [ "$ip" != "-" ]; then
-					printf 'filter add dev %s parent ffff: protocol ip prio 2 u32 match ip src %s/32 action mirred egress redirect dev %s\n' "$lan_dev" "$ip" "$EQOS_IFB_DEV"
+					printf 'filter add block %s protocol ip prio 3 u32 match ip src %s/32 action mirred egress redirect dev %s\n' "$EQOS_TC_INGRESS_BLOCK" "$ip" "$EQOS_IFB_DEV"
 				fi
 				if [ -n "$mac" ] && [ "$mac" != "-" ]; then
-					printf 'filter add dev %s parent ffff: protocol ipv6 prio 2 u32 match ether src %s action mirred egress redirect dev %s\n' "$lan_dev" "$mac" "$EQOS_IFB_DEV"
+					printf 'filter add block %s protocol ipv6 prio 4 u32 match ether src %s action mirred egress redirect dev %s\n' "$EQOS_TC_INGRESS_BLOCK" "$mac" "$EQOS_IFB_DEV"
 				fi
 			done < "$entries"
 		} > "$batch" || {

@@ -340,11 +340,50 @@ eqos_rebind_ipv4() {
 	done < "$input"
 }
 
+eqos_normalize_game_udp_ports() {
+	awk '
+		{
+			n = split($0, parts, /[, \t\r]+/)
+			for (i = 1; i <= n; i++) {
+				tok = parts[i]
+				if (tok !~ /^[0-9]+$/) continue
+				sub(/^0+/, "", tok)
+				if (length(tok) == 0 || length(tok) > 5) continue
+				p = tok + 0
+				if (p > 65535 || seen[p]++) continue
+				printf "%s%d", count++ ? " " : "", p
+			}
+		}
+		END { print "" }
+	'
+}
+
+eqos_publish_game_udp_ports() {
+	local ports="$1" mode="${2:-required}" rc
+	local param="${EQOS_GAME_UDP_PARAM:-/sys/module/mtk_eqos_policy/parameters/game_udp_exclude_ports}"
+	local input="$EQOS_STATE/game-udp-ports"
+
+	# One sysfs write replaces the whole policy, including an explicit empty list.
+	[ -e "$param" ] || {
+		[ "$mode" != optional ] || return 0
+		log_debug "game_udp_policy op=$$ result=failed reason=parameter_missing"
+		return 1
+	}
+	printf '%s\n' "$ports" > "$input" || return 1
+	if dd if="$input" of="$param" bs=4096 2>/dev/null; then
+		log_debug "game_udp_policy op=$$ result=published ports=$(wc -w < "$input" | awk '{print $1}')"
+	else
+		rc=$?
+		log_debug "game_udp_policy op=$$ result=failed rc=$rc"
+		return "$rc"
+	fi
+}
+
 eqos_ipv4_rules() {
 	local clients="$1" smart="$2" enable="$3"
 	local exclude_ports="${4-443 80}"
 	local effective="$EQOS_STATE/ipv4-clients"
-	local ip dl up mac binding kind mark hash jump="" wdev port
+	local ip dl up mac binding kind mark hash jump="" wdev port field
 	# eqos previously replaced a prior row for the same IPv4 address.
 	# Render that same effective row in both the kernel and iptables.
 	awk '$1 != "-" { rows[$1]=$0; order[$1]=NR }
@@ -383,26 +422,14 @@ eqos_ipv4_rules() {
 			done < "$effective"
 			[ "$smart" != 1 ] || echo '-A eqos -j eqos_dhcp'
 
-			# 3. 109-subnet Game UDP (Plan B: deterministic HNAT Q1/Q33 without
-			# 5th-packet length trap; bulk QUIC/HTTP3 ports restored to WRR).
-			echo '-A eqos -s 192.168.109.0/24 -p udp -j DSCP --set-dscp 1'
-			echo '-A eqos -d 192.168.109.0/24 -p udp -j DSCP --set-dscp 33'
-			printf '%s\n' "$exclude_ports" | awk '
-				{
-					n = split($0, parts, /[, \t\r]+/)
-					for (i = 1; i <= n; i++) {
-						tok = parts[i]
-						if (tok !~ /^[0-9]+$/) continue
-						sub(/^0+/, "", tok)
-						if (length(tok) >= 1 && length(tok) <= 5) {
-							p = tok + 0
-							if (p >= 1 && p <= 65535 && !seen[p]++) print p
-						}
-					}
-				}
-			' | while read -r port; do
-				echo "-A eqos -s 192.168.109.0/24 -p udp --dport $port -j DSCP --set-dscp 2"
-				echo "-A eqos -d 192.168.109.0/24 -p udp --sport $port -j DSCP --set-dscp 34"
+			# 3. Game UDP excludes fragmented IPv4 and bulk ports in both directions.
+			echo '-A eqos -s 192.168.109.0/24 -p udp -m u32 --u32 "4&0x3fff=0" -j DSCP --set-dscp 1'
+			echo '-A eqos -d 192.168.109.0/24 -p udp -m u32 --u32 "4&0x3fff=0" -j DSCP --set-dscp 33'
+			for port in $exclude_ports; do
+				for field in sport dport; do
+					echo "-A eqos -s 192.168.109.0/24 -p udp -m u32 --u32 \"4&0x3fff=0\" --$field $port -j DSCP --set-dscp 2"
+					echo "-A eqos -d 192.168.109.0/24 -p udp -m u32 --u32 \"4&0x3fff=0\" --$field $port -j DSCP --set-dscp 34"
+				done
 			done
 
 			# 4. Static VIP subnet range (192.168.{110-119}.{10-39}).
