@@ -6,7 +6,7 @@ case "$ACTION" in
 	*) exit 0 ;;
 esac
 
-EQOS_STATE="/var/run/eqos"
+: "${EQOS_STATE:=/var/run/eqos}"
 
 . /lib/functions.sh
 . /lib/functions/eqos-wan.sh
@@ -17,12 +17,21 @@ config_get_bool enabled config enabled 0
 [ "$enabled" = 1 ] || exit 0
 
 config_get_bool lan_tc_enabled config lan_tc_enabled 1
-if [ "$INTERFACE" = "lan" ] && { [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ]; }; then
-	if [ -f "$EQOS_TC_STATE" ] || [ "$lan_tc_enabled" = 1 ]; then
-		logger -p daemon.debug -t eqos-hotplug "LAN event action=$ACTION interface=$INTERFACE"
+if { [ "$ACTION" = "ifup" ] || [ "$ACTION" = "ifupdate" ]; } &&
+   eqos_tc_is_lan_hotplug "$INTERFACE" "$DEVICE"; then
+	if [ -f "$EQOS_TC_STATE" ]; then
+		logger -p daemon.debug -t eqos-hotplug "LAN event action=$ACTION interface=$INTERFACE device=$DEVICE (tc active)"
 		/etc/init.d/eqos reload
 		exit $?
+	elif [ "$lan_tc_enabled" = 1 ]; then
+		if [ ! -f "$EQOS_STATE/clients" ] || eqos_tc_clients_has_limited "$EQOS_STATE/clients"; then
+			logger -p daemon.debug -t eqos-hotplug "LAN event action=$ACTION interface=$INTERFACE device=$DEVICE"
+			/etc/init.d/eqos reload
+			exit $?
+		fi
+		logger -p daemon.debug -t eqos-hotplug "LAN event skipped action=$ACTION interface=$INTERFACE (no rate-limited devices)"
 	fi
+	exit 0
 fi
 
 if [ "$ACTION" = "ifupdate" ] && [ "$IFUPDATE_ROUTES" != 1 ]; then

@@ -91,12 +91,14 @@ absent 'iptables-restore -w10' "$LOADBALANCE" "loadbalance must NOT use invalid 
 absent 'iptables-restore -w10' "$DHCP_MARK" "dhcp_mark must NOT use invalid -w10 option on iptables 1.8.7"
 absent 'ip6tables-restore -w10' "$DHCP_MARK" "dhcp_mark must NOT use invalid -w10 option on ip6tables 1.8.7"
 absent 'iptables-restore -w10' "$EQOS_POLICY" "eqos-policy must NOT use invalid -w10 option on iptables 1.8.7"
-contains 'EQOS_LOCK="/var/lock/eqos_init.lock"' "$EQOS_INIT" "eqos init must serialize with flock"
+contains 'EQOS_LOCK:=/var/lock/eqos_init.lock' "$EQOS_INIT" "eqos init must serialize with flock"
 contains 'flock -xn 8' "$EQOS_INIT" "eqos init must use BusyBox-compatible flock -xn loop"
 absent 'flock -w' "$EQOS_INIT" "eqos init must NOT use unsupported BusyBox flock -w"
 
-# 8. v2ray-geodata Makefile shell escaping fix
-contains '$$(sha256sum geoip.dat' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must escape \$\$ in shell subshell"
+# 8. v2ray-geodata Makefile zero-$ sha256sum verification (no Make eval double-expansion)
+contains "grep -oE '^[0-9a-fA-F]{64}' geoip.dat.sha256sum" "$V2RAY_GEO_MK" "v2ray-geodata Makefile must validate 64-hex geoip sha256sum without Make \$ expansion"
+contains '| sha256sum -c -' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must verify checksums with sha256sum -c -"
+absent '$$(sha256sum' "$V2RAY_GEO_MK" "v2ray-geodata Makefile must not rely on Make eval double-expanded \$\$(sha256sum)"
 
 # 9. Cross-repo checks against the feeds selected for this build.
 [ -f "$MOSDNS_INIT" ] || fail "packages feed missing; set PACKAGES_FEED"

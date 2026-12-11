@@ -9,11 +9,14 @@
 # ┌─────────────────────────────────────────────────────┐
 # │  SP 专属队列（Strict Priority，绝对优先）            │
 # ├──────┬──────────────────────────────────────────────┤
-# │  Q0  │ VIP 上传  SP EF — 仅限 VIP 设备占用          │
-# │  Q32 │ VIP 下载  SP EF — 仅限 VIP 设备占用          │
-# │  Q1  │ 游戏上传  SP EF — 109.x 子网 UDP≤300B        │
-# │  Q33 │ 游戏下载  SP EF — 109.x 子网 UDP≤300B        │
+# │  Q0  │ VIP 上传  SP EF — 仅限 VIP 设备占用（80% 上限） │
+# │  Q32 │ VIP 下载  SP EF — 仅限 VIP 设备占用（80% 上限） │
+# │  Q1  │ 游戏上传  SP EF — 109.x UDP（10% 上限，保底 ≥5M）│
+# │  Q33 │ 游戏下载  SP EF — 109.x UDP（10% 上限，保底 ≥5M）│
 # └──────┴──────────────────────────────────────────────┘
+#
+# CAKE 协同优先级阈值（diffserv8 / precedence）：
+#   Tin 7 (VIP): 80% | Tin 6 (109 游戏小 UDP): 10% | Tin 2 (普通): 90%（三队列饱和保底 ≥10%）
 #
 # VIP 设备的判定方式（两种，任一满足即为 VIP）：
 #   ① 静态 IP 范围（eqos 链 u32 规则，限速设备有最终覆盖规则）：
@@ -32,7 +35,7 @@
 # │  Q34-Q62 │ 下载  WRR AF41 — sch3，29 个用户槽位    │
 # │                                                     │
 # │ 以下流量进入 WRR 普通槽（不管是 DHCP 还是手动 IP）: │
-# │  · 109.x 子网默认流量（非 UDP≤300B 部分）          │
+# │  · 109.x 子网默认流量（TCP 及排除端口的 UDP，如 443/80）│
 # │  · .1-.9   手动指定 IP（非 VIP 范围）              │
 # │  · .40-.254 DHCP 下发 IP（未被 VIP/限速标记）      │
 # │  · 其他子网普通设备（未在 LuCI 配置限速或 VIP）     │
@@ -44,18 +47,20 @@
 # │  Q31 │ 限速上传  WRR BE — sch2                     │
 # │  Q63 │ 限速下载  WRR BE — sch3                     │
 # │                                                     │
-# │ 触发条件：eqos add 时 dl>0 或 up>0                  │
-# │ 纯硬件实现：Q31/Q63 的 max_rate shaper 设置为       │
+# │ 触发条件：eqos add 时 dl>0 或 up>0（支持单向限速，   │
+# │   0 速率方向仍走 per-user WRR 槽不误继承限速上限）  │
+# │ 硬件实现：Q31/Q63 的 max_rate shaper 设置为         │
 # │   所有限速设备中 up/dl 的最大值（kbps）。           │
+# │ 软路径协同：lan_tc_enabled=1 时启用 Mode A br-lan / │
+# │   ifb4eqos 按 IP 独立 TC 软限速覆盖代理及非 HNAT。  │
 # │ 状态文件：/tmp/rl_max_rates "<max_dl> <max_up>"     │
-# │          eqos 链末尾应用显式设备覆盖   │
-# │ 无 tc HTB，无 IFB，零 CPU 开销。                    │
+# │          eqos 链末尾应用显式设备覆盖               │
 # └─────────────────────────────────────────────────────┘
 #
-# 109.x 子网游戏加速（eqos 链静态规则）：
-#   UDP ≤300B 的小包（游戏心跳/实时帧）→ Q1/Q33 SP EF
-#   显式限速设备会被后续精确 IP 规则最终覆盖回 Q31/Q63
-#   其余 109.x 流量（TCP、大 UDP）→ WRR 普通槽 Q2-30/Q34-62
+# 109.x 子网游戏加速（eqos 链 Plan B 静态规则）：
+#   192.168.109.0/24 UDP → Q1/Q33 SP EF（排除 QUIC/HTTP3 等 game_udp_exclude_ports）
+#   显式限速设备会被后续精确 IP 规则按方向覆盖回 Q31/Q63 或 WRR
+#   其余 109.x 流量（TCP、被排除端口 UDP）→ WRR 普通槽 Q2-30/Q34-62
 #
 # ═══════════════════════════════════════════════════════
 #  IPv6 队列分配规则（完整定义）
@@ -84,12 +89,12 @@
 #  硬件队列 ID → 调度器映射
 # ═══════════════════════════════════════════════════════
 #
-#   Q0        : VIP 上传   SP  EF   (sch0)
-#   Q1        : 游戏上传   SP  EF   (sch0, 109.x UDP≤300B)
+#   Q0        : VIP 上传   SP  EF   (sch0, 80% 上限)
+#   Q1        : 游戏上传   SP  EF   (sch0, 109.x UDP Plan B, 10% 上限, 保底 ≥5M)
 #   Q2-Q30    : 普通上传  WRR AF41  (sch2, per-user hash 槽)
 #   Q31       : 限速上传  WRR BE    (sch2, 所有限速设备共享)
-#   Q32       : VIP 下载   SP  EF   (sch1)
-#   Q33       : 游戏下载   SP  EF   (sch1, 109.x UDP≤300B)
+#   Q32       : VIP 下载   SP  EF   (sch1, 80% 上限)
+#   Q33       : 游戏下载   SP  EF   (sch1, 109.x UDP Plan B, 10% 上限, 保底 ≥5M)
 #   Q34-Q62   : 普通下载  WRR AF41  (sch3, per-user hash 槽)
 #   Q63       : 限速下载  WRR BE    (sch3, 所有限速设备共享)
 
@@ -149,12 +154,68 @@ check_queue() {
         || fail "Q${qid} (${label}): 期望 sch=${expect_sch}, 实际 sch=${SCH}"
 }
 
-check_queue 0  0 "VIP 上传 SP"
-check_queue 1  0 "游戏 上传 SP"
+check_queue 0  0 "VIP 上传 SP (80% cap)"
+check_queue 1  0 "游戏 上传 SP (10% cap, min 5M)"
 check_queue 31 2 "限速 上传 WRR"
-check_queue 32 1 "VIP 下载 SP"
-check_queue 33 1 "游戏 下载 SP"
+check_queue 32 1 "VIP 下载 SP (80% cap)"
+check_queue 33 1 "游戏 下载 SP (10% cap, min 5M)"
 check_queue 63 3 "限速 下载 WRR"
+
+# ── Q0/Q32 (80%) 与 Q1/Q33 (10%, 保底 5M) 防饿死上限验证 ──
+# 匹配 hnat_debugfs.c 7-bit mantissa 量化规则: while (rate > 127) { rate /= 10; exp++; }
+quantize_qdma_rate() {
+    local rate="$1" exp=0
+    while [ "$rate" -gt 127 ]; do
+        rate=$((rate / 10))
+        exp=$((exp + 1))
+    done
+    while [ "$exp" -gt 0 ]; do
+        rate=$((rate * 10))
+        exp=$((exp - 1))
+    done
+    echo "$rate"
+}
+
+check_sp_cap() {
+    local qid="$1" expect_kbps="$2" label="$3"
+    local F="$QDMA/qdma_txq${qid}"
+    [ -f "$F" ] || return 0
+    local max_line max_en max_rate q_expect
+    max_line="$(awk '$1 == "max" { print $2, $3 }' "$F" 2>/dev/null)"
+    max_en="${max_line%% *}"; max_en="${max_en:-0}"
+    max_rate="${max_line#* }"; [ "$max_rate" = "$max_line" ] && max_rate=0
+    q_expect="$(quantize_qdma_rate "$expect_kbps")"
+    if [ "$max_en" = "1" ] && [ "$max_rate" -eq "$q_expect" ] 2>/dev/null; then
+        ok "Q${qid} (${label}): max_rate=${max_rate}kbps (期望量化=${q_expect}kbps, 原始=${expect_kbps}kbps) ✓"
+    else
+        fail "Q${qid} (${label}): 期望 max_en=1 rate=${q_expect}kbps (原始=${expect_kbps}kbps), 实际 en=${max_en} rate=${max_rate}kbps"
+    fi
+}
+
+CFG_DL="$(uci -q get eqos.config.download 2>/dev/null | sed 's/^[ 	]*//; s/[ 	]*$//')"
+CFG_UP="$(uci -q get eqos.config.upload 2>/dev/null | sed 's/^[ 	]*//; s/[ 	]*$//')"
+case "$CFG_UP" in ""|*[!0-9]*) CFG_UP=0 ;; esac
+case "$CFG_DL" in ""|*[!0-9]*) CFG_DL=0 ;; esac
+CFG_UP="$(printf '%s' "$CFG_UP" | sed 's/^0*\([0-9]\)/\1/')"
+CFG_DL="$(printf '%s' "$CFG_DL" | sed 's/^0*\([0-9]\)/\1/')"
+if [ "$CFG_UP" -gt 0 ]; then
+    EXP_UP_TOT=$((CFG_UP * 1000))
+    EXP_VIP_UP=$((CFG_UP * 800))
+    EXP_GAME_UP=$((CFG_UP * 100))
+    [ "$EXP_GAME_UP" -lt 5000 ] && EXP_GAME_UP=5000
+    [ "$EXP_GAME_UP" -gt "$EXP_UP_TOT" ] && EXP_GAME_UP="$EXP_UP_TOT"
+    check_sp_cap 0 "$EXP_VIP_UP" "VIP 上传 80% 上限"
+    check_sp_cap 1 "$EXP_GAME_UP" "游戏 上传 10% 上限"
+fi
+if [ "$CFG_DL" -gt 0 ]; then
+    EXP_DL_TOT=$((CFG_DL * 1000))
+    EXP_VIP_DL=$((CFG_DL * 800))
+    EXP_GAME_DL=$((CFG_DL * 100))
+    [ "$EXP_GAME_DL" -lt 5000 ] && EXP_GAME_DL=5000
+    [ "$EXP_GAME_DL" -gt "$EXP_DL_TOT" ] && EXP_GAME_DL="$EXP_DL_TOT"
+    check_sp_cap 32 "$EXP_VIP_DL" "VIP 下载 80% 上限"
+    check_sp_cap 33 "$EXP_GAME_DL" "游戏 下载 10% 上限"
+fi
 
 # ── Q31/Q63 硬件 max_rate shaper 验证 ──
 RL_MAX_FILE="/tmp/rl_max_rates"
@@ -243,10 +304,26 @@ else
     fail "FORWARD 缺少 eqos 跳转"
 fi
 
-check_forward_rule "109.x 游戏上传 UDP≤300B → DSCP=1" \
-    -p udp -m length --length :300 -s 192.168.109.0/24 -j DSCP --set-dscp 1
-check_forward_rule "109.x 游戏下载 UDP≤300B → DSCP=33" \
-    -p udp -m length --length :300 -d 192.168.109.0/24 -j DSCP --set-dscp 33
+check_forward_rule "109.x 游戏上传 UDP (Plan B) → DSCP=1" \
+    -s 192.168.109.0/24 -p udp -j DSCP --set-dscp 1
+check_forward_rule "109.x 游戏下载 UDP (Plan B) → DSCP=33" \
+    -d 192.168.109.0/24 -p udp -j DSCP --set-dscp 33
+
+GAME_EXCL_RAW="$(uci -q get eqos.config.game_udp_exclude_ports 2>/dev/null || echo '443 80')"
+case "$(printf '%s' "$GAME_EXCL_RAW" | sed 's/^[ 	]*//; s/[ 	]*$//' | tr 'A-Z' 'a-z')" in
+    none) GAME_EXCL_RAW="" ;;
+esac
+for excl_port in $(printf '%s\n' "$GAME_EXCL_RAW" | tr ',' ' '); do
+    case "$excl_port" in
+        ""|*[!0-9]*) continue ;;
+    esac
+    [ "$excl_port" -ge 1 ] && [ "$excl_port" -le 65535 ] || continue
+    check_forward_rule "109.x 排除端口 UDP dport=${excl_port} → WRR DSCP=2" \
+        -s 192.168.109.0/24 -p udp --dport "$excl_port" -j DSCP --set-dscp 2
+    check_forward_rule "109.x 排除端口 UDP sport=${excl_port} → WRR DSCP=34" \
+        -d 192.168.109.0/24 -p udp --sport "$excl_port" -j DSCP --set-dscp 34
+done
+
 check_forward_rule "静态VIP 上传 u32 → DSCP=0" \
     -s 192.168.0.0/16 \
     -m u32 --u32 "0xc&0xff00=0x6e00:0x7700 && 0xc&0xff=0x0a:0x27" \
@@ -257,33 +334,55 @@ check_forward_rule "静态VIP 下载 u32 → DSCP=32" \
     -j DSCP --set-dscp 32
 
 RL_FORWARD_COUNT=0
+EXPECT_RL_UP=0
+EXPECT_RL_DN=0
+UCI_RL_LOADED=0
 check_rate_limit_forward_override() {
     local cfg="$1"
-    local ip dl up enabled comment
+    local ip dl up enabled comment comment_norm
 
     config_get_bool enabled "$cfg" enabled 1
     [ "$enabled" = 1 ] || return 0
     config_get comment "$cfg" comment
-    case "$comment" in vip|64) return 0 ;; esac
+    comment_norm="$(printf '%s' "$comment" | sed 's/^[ 	]*//; s/[ 	]*$//' | tr 'A-Z' 'a-z')"
+    case "$comment_norm" in vip|64) return 0 ;; esac
     config_get ip "$cfg" ip
     config_get dl "$cfg" download 0
     config_get up "$cfg" upload 0
+    ip="$(printf '%s' "$ip" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+    dl="$(printf '%s' "$dl" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+    up="$(printf '%s' "$up" | sed 's/^[ 	]*//; s/[ 	]*$//')"
     [ -n "$ip" ] || return 0
-    [ "${dl:-0}" -ne 0 ] || [ "${up:-0}" -ne 0 ] || return 0
+    case "${dl:-0}" in *[!0-9]*) dl=0 ;; esac
+    case "${up:-0}" in *[!0-9]*) up=0 ;; esac
+    dl="$(printf '%s' "${dl:-0}" | sed 's/^0*\([0-9]\)/\1/')"
+    up="$(printf '%s' "${up:-0}" | sed 's/^0*\([0-9]\)/\1/')"
+    [ "${dl:-0}" -gt 0 ] || [ "${up:-0}" -gt 0 ] || return 0
 
     RL_FORWARD_COUNT=$((RL_FORWARD_COUNT + 1))
-    check_forward_rule "限速最终覆盖 上传 ${ip} → DSCP=31" \
-        -s "$ip" -j DSCP --set-dscp 31
-    check_forward_rule "限速最终覆盖 下载 ${ip} → DSCP=63" \
-        -d "$ip" -j DSCP --set-dscp 63
+    if [ "${up:-0}" -gt 0 ]; then
+        EXPECT_RL_UP=$((EXPECT_RL_UP + 1))
+        check_forward_rule "限速最终覆盖 上传 ${ip} → DSCP=31" \
+            -s "$ip" -j DSCP --set-dscp 31
+    else
+        info "单向限速 ${ip}: 上传=0（走 per-user WRR 槽，不进 Q31）"
+    fi
+    if [ "${dl:-0}" -gt 0 ]; then
+        EXPECT_RL_DN=$((EXPECT_RL_DN + 1))
+        check_forward_rule "限速最终覆盖 下载 ${ip} → DSCP=63" \
+            -d "$ip" -j DSCP --set-dscp 63
+    else
+        info "单向限速 ${ip}: 下载=0（走 per-user WRR 槽，不进 Q63）"
+    fi
 }
 
 if [ -r /lib/functions.sh ]; then
     . /lib/functions.sh
     config_load eqos
+    UCI_RL_LOADED=1
     config_foreach check_rate_limit_forward_override device
     [ "$RL_FORWARD_COUNT" -gt 0 ] \
-        && ok "限速设备 eqos 最终覆盖规则已检查：${RL_FORWARD_COUNT} 个设备" \
+        && ok "限速设备 eqos 最终覆盖规则已检查：${RL_FORWARD_COUNT} 个设备（上传限速=${EXPECT_RL_UP}，下载限速=${EXPECT_RL_DN}）" \
         || info "未配置限速设备，跳过 eqos 最终覆盖检查"
 else
     info "/lib/functions.sh 不存在，跳过限速设备 eqos 最终覆盖检查"
@@ -375,8 +474,8 @@ else
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "VIP" "Q0"  "VIP 上传 SP EF"  "$C0"
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""   "Q32" "VIP 下载 SP EF"  "$C32"
     echo "  ╠══════════════════╬═══════════╬══════════════════════════╬══════╣"
-    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "游戏(109.x)" "Q1"  "游戏上传 UDP≤300B"  "$C1"
-    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""             "Q33" "游戏下载 UDP≤300B"  "$C33"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "游戏(109.x)" "Q1"  "游戏上传 109 UDP Plan B" "$C1"
+    printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""             "Q33" "游戏下载 109 UDP Plan B" "$C33"
     echo "  ╠══════════════════╬═══════════╬══════════════════════════╬══════╣"
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" "WRR普通" "Q2-30"  "WRR 普通上传 AF41" "$CNT_UP"
     printf "  ║ %-16s ║ %-9s ║ %-24s ║ %4d ║\n" ""       "Q34-62" "WRR 普通下载 AF41" "$CNT_DN"
@@ -426,33 +525,42 @@ else
     echo "  《限速队列健康检查》"
     sep
 
-    # 1. 检查 eqos 链中 DSCP=31/63 规则数（每个限速设备 2 条：上传+下载）
+    # 1. 检查 eqos 链中 DSCP=31/63 规则数（支持单向限速：分别核对上传/下载方向）
     RL_RULES_UP=$(iptables -t mangle -L eqos -n 2>/dev/null | grep -c 'DSCP set 0x1f')
     RL_RULES_DN=$(iptables -t mangle -L eqos -n 2>/dev/null | grep -c 'DSCP set 0x3f')
     RL_RULES_UP=$(echo "$RL_RULES_UP" | tr -d '\n\r'); RL_RULES_UP=${RL_RULES_UP:-0}
     RL_RULES_DN=$(echo "$RL_RULES_DN" | tr -d '\n\r'); RL_RULES_DN=${RL_RULES_DN:-0}
 
-    if [ "$RL_RULES_UP" -gt 0 ] && [ "$RL_RULES_UP" -eq "$RL_RULES_DN" ]; then
-        ok "eqos 链限速规则对称：DSCP=31 ($RL_RULES_UP 条) = DSCP=63 ($RL_RULES_DN 条)"
-    elif [ "$RL_RULES_UP" -eq 0 ] && [ "$RL_RULES_DN" -eq 0 ]; then
-        info "eqos 链无限速规则（无限速设备配置）"
+    if [ "$UCI_RL_LOADED" = 1 ]; then
+        if [ "$RL_RULES_UP" -eq "$EXPECT_RL_UP" ] && [ "$RL_RULES_DN" -eq "$EXPECT_RL_DN" ]; then
+            if [ "$RL_RULES_UP" -eq 0 ] && [ "$RL_RULES_DN" -eq 0 ]; then
+                info "eqos 链无限速规则（无限速设备配置）"
+            else
+                ok "eqos 链限速规则与配置一致：DSCP=31 ($RL_RULES_UP/$EXPECT_RL_UP 条)，DSCP=63 ($RL_RULES_DN/$EXPECT_RL_DN 条)"
+            fi
+        else
+            fail "eqos 链限速规则与配置不一致：DSCP=31 实际=$RL_RULES_UP 期望=$EXPECT_RL_UP，DSCP=63 实际=$RL_RULES_DN 期望=$EXPECT_RL_DN"
+        fi
+    elif [ "$RL_RULES_UP" -gt 0 ] || [ "$RL_RULES_DN" -gt 0 ]; then
+        ok "eqos 链已安装限速规则：DSCP=31=$RL_RULES_UP 条，DSCP=63=$RL_RULES_DN 条（允许单向限速）"
     else
-        fail "eqos 链限速规则不对称：DSCP=31=$RL_RULES_UP 条，DSCP=63=$RL_RULES_DN 条"
+        info "eqos 链无限速规则（无限速设备配置）"
     fi
 
-    # 2. 验证 rl_max_file 状态与 HNAT 条目数一致性
+    # 2. 验证 rl_max_file 状态与限速规则一致性（兼容单向限速）
     RL_MAX_FILE="/tmp/rl_max_rates"
     if [ -f "$RL_MAX_FILE" ]; then
         read CHK_DL CHK_UP < "$RL_MAX_FILE" 2>/dev/null
         CHK_DL=${CHK_DL:-0}; CHK_UP=${CHK_UP:-0}
         info "rl_max_file: max_dl=${CHK_DL}kbps  max_up=${CHK_UP}kbps"
-        if [ "$RL_RULES_UP" -gt 0 ] && [ "$CHK_UP" -eq 0 ] && [ "$CHK_DL" -eq 0 ]; then
-            fail "有限速规则但 rl_max_file 速率为 0 — Q31/Q63 max_rate shaper 未正确配置"
-        elif [ "$RL_RULES_UP" -gt 0 ]; then
-            ok "rl_max_file 与 eqos 限速规则一致（有限速设备，max_dl=${CHK_DL}k max_up=${CHK_UP}k）"
+        if { [ "$RL_RULES_UP" -gt 0 ] && [ "$CHK_UP" -eq 0 ]; } ||
+           { [ "$RL_RULES_DN" -gt 0 ] && [ "$CHK_DL" -eq 0 ]; }; then
+            fail "有限速规则但 rl_max_file 对应方向速率为 0（up_rules=$RL_RULES_UP max_up=$CHK_UP dn_rules=$RL_RULES_DN max_dl=$CHK_DL）"
+        elif [ "$RL_RULES_UP" -gt 0 ] || [ "$RL_RULES_DN" -gt 0 ]; then
+            ok "rl_max_file 与 eqos 限速规则一致（max_dl=${CHK_DL}k max_up=${CHK_UP}k）"
         fi
     else
-        [ "$RL_RULES_UP" -gt 0 ] \
+        [ "$RL_RULES_UP" -gt 0 ] || [ "$RL_RULES_DN" -gt 0 ] \
             && fail "eqos 链有限速规则但 rl_max_file 不存在 — max_rate shaper 状态丢失" \
             || info "rl_max_file 不存在（无限速设备或 eqos 未启动）"
     fi
@@ -462,16 +570,11 @@ else
         && info "Q31/Q63 HNAT 条目：上传=$C31 下载=$C63（限速设备已建 HNAT 表）" \
         || info "Q31/Q63 无 HNAT 条目（限速设备未通信或 HNAT 未建表）"
 
-    # 4. Q31/Q63 对称性检查
+    # 4. Q31/Q63 条目分布提示（单向限速场景允许单侧为 0）
     if [ "$C31" -gt 0 ] && [ "$C63" -gt 0 ]; then
         DIFF=$(( C31 - C63 ))
         [ "$DIFF" -lt 0 ] && DIFF=$(( 0 - DIFF ))
-        RATIO_THRESHOLD=5
-        if [ "$DIFF" -le "$RATIO_THRESHOLD" ]; then
-            ok "Q31/Q63 条目数基本对称（上传=$C31 下载=$C63 差值=$DIFF ≤ $RATIO_THRESHOLD）"
-        else
-            fail "Q31/Q63 条目不对称（上传=$C31 下载=$C63 差值=$DIFF）— 限速规则可能不完整"
-        fi
+        info "Q31/Q63 双向均有活跃条目（上传=$C31 下载=$C63 差值=$DIFF）"
     fi
 fi
 
@@ -490,7 +593,7 @@ for q in $(seq 0 31); do
     SCH=$(grep -i 'scheduler:' "$F" | grep -oE '[0-9]+' | head -1); SCH=${SCH:-"?"}
     case $q in
         0)  CAT="VIP";  LBL="VIP 上传 SP EF"              ;;
-        1)  CAT="游戏"; LBL="游戏 UDP≤300B 上传 SP EF"    ;;
+        1)  CAT="游戏"; LBL="游戏 109 UDP 上传 SP EF"   ;;
         31) CAT="限速"; LBL="限速设备 上传 WRR BE(共享)"  ;;
         *)  CAT="WRR";  LBL="WRR 普通上传 AF41"           ;;
     esac
@@ -511,7 +614,7 @@ for q in $(seq 32 63); do
     SCH=$(grep -i 'scheduler:' "$F" | grep -oE '[0-9]+' | head -1); SCH=${SCH:-"?"}
     case $q in
         32) CAT="VIP";  LBL="VIP 下载 SP EF"              ;;
-        33) CAT="游戏"; LBL="游戏 UDP≤300B 下载 SP EF"    ;;
+        33) CAT="游戏"; LBL="游戏 109 UDP 下载 SP EF"   ;;
         63) CAT="限速"; LBL="限速设备 下载 WRR BE(共享)"  ;;
         *)  CAT="WRR";  LBL="WRR 普通下载 AF41"           ;;
     esac
@@ -582,18 +685,18 @@ _pps() {
 echo "  队列        | 期望流量               | pps（包/秒）"
 echo "  ------------|------------------------|-------------"
 printf "  Q0  (SP EF) | VIP 上传               | %s\n" "$(_pps $A_0  $B_0)"
-printf "  Q1  (SP EF) | 游戏 上传 UDP<=300B    | %s\n" "$(_pps $A_1  $B_1)"
+printf "  Q1  (SP EF) | 游戏 上传 109 UDP Plan B | %s\n" "$(_pps $A_1  $B_1)"
 printf "  Q2-30(WRR)  | smarthqos 上传 AF41    | %s\n" "$(_pps $A_UP $B_UP)"
 printf "  Q31 (WRR)   | 限速设备 上传 BE       | %s\n" "$(_pps $A_31 $B_31)"
 printf "  Q32 (SP EF) | VIP 下载               | %s\n" "$(_pps $A_32 $B_32)"
-printf "  Q33 (SP EF) | 游戏 下载 UDP<=300B    | %s\n" "$(_pps $A_33 $B_33)"
+printf "  Q33 (SP EF) | 游戏 下载 109 UDP Plan B | %s\n" "$(_pps $A_33 $B_33)"
 printf "  Q34-62(WRR) | smarthqos 下载 AF41    | %s\n" "$(_pps $A_DN $B_DN)"
 printf "  Q63 (WRR)   | 限速设备 下载 BE       | %s\n" "$(_pps $A_63 $B_63)"
 
 echo ""
 echo "  ◀ 基于 iptables 包计数差值（每3秒）"
 echo "  期望正常运行: Q0>0 或 Q32>0 (有VIP流量时)"
-echo "               Q1>0 或 Q33>0 (有109.x UDP小包时)"
+echo "               Q1>0 或 Q33>0 (有109.x UDP游戏流量时)"
 echo "               Q31/Q63 仅限速设备有流量时非零"
 
 

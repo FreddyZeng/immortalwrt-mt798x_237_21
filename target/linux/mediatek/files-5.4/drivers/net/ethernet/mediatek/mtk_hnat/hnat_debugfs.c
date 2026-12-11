@@ -2428,7 +2428,8 @@ static ssize_t hnat_invalidate_ipv4_write(struct file *file,
 	int udp;
 	ssize_t ret = -EINVAL;
 
-	if (!count || count >= PAGE_SIZE || *ppos < 0)
+	/* Up to 256 IPv4 prefixes (~19 bytes each + mode token) can exceed 4 KiB. */
+	if (!count || count > 2 * PAGE_SIZE || *ppos < 0)
 		return -EINVAL;
 	input = memdup_user_nul(buf, count);
 	if (IS_ERR(input))

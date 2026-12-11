@@ -1210,7 +1210,7 @@ dnsmasq_clear_table() {
 	command -v "\$restore_cmd" >/dev/null 2>&1 || return 0
 	rules="\$(\$save_cmd -t nat 2>/dev/null | awk '/^-A PREROUTING / && \$0 ~ /--comment ("DNSMASQ"|DNSMASQ)( |$)/ { sub(/^-A /, "-D "); print }')"
 	[ -n "\$rules" ] || return 0
-	printf '*nat\n%s\nCOMMIT\n' "\$rules" | "\$restore_cmd" -w 5 --noflush 2>/dev/null || true
+	printf '*nat\n%s\nCOMMIT\n' "\$rules" | "\$restore_cmd" --wait=5 --noflush 2>/dev/null || true
 }
 
 dnsmasq_clear_table iptables-save iptables-restore
@@ -1252,7 +1252,7 @@ iptables_clear_table()
 	command -v "$restore_cmd" >/dev/null 2>&1 || return 0
 	rules="$($save_cmd -t nat 2>/dev/null | awk '/^-A PREROUTING / && $0 ~ /--comment ("DNSMASQ"|DNSMASQ)( |$)/ { sub(/^-A /, "-D "); print }')"
 	[ -n "$rules" ] || return 0
-	printf '*nat\n%s\nCOMMIT\n' "$rules" | "$restore_cmd" -w 5 --noflush 2>/dev/null || true
+	printf '*nat\n%s\nCOMMIT\n' "$rules" | "$restore_cmd" --wait=5 --noflush 2>/dev/null || true
 }
 
 iptables_clear()

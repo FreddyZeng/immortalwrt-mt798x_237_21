@@ -1,0 +1,27 @@
+From: ImmortalWrt Audit Fix
+Subject: [PATCH] proc: export If-None-Match header as HTTP_IF_NONE_MATCH to CGI
+
+uhttpd's CGI environment whitelist in proc.c omits the standard
+If-None-Match request header, preventing CGI scripts (such as LuCI)
+from handling conditional GET / ETag 304 responses.
+
+Add if-none-match to __headers and export it as HTTP_IF_NONE_MATCH.
+---
+--- a/proc.c
++++ b/proc.c
+@@ -30,6 +30,7 @@
+ 	__header(connection, connection) \
+ 	__header(cookie, cookie) \
+ 	__header(host, host) \
++	__header(if_none_match, if-none-match) \
+ 	__header(origin, origin) \
+ 	__header(referer, referer) \
+ 	__header(user_agent, user-agent) \
+@@ -64,6 +65,7 @@
+ 	{ "HTTP_CONNECTION", HDR_connection },
+ 	{ "HTTP_COOKIE", HDR_cookie },
+ 	{ "HTTP_HOST", HDR_host },
++	{ "HTTP_IF_NONE_MATCH", HDR_if_none_match },
+ 	{ "HTTP_ORIGIN", HDR_origin },
+ 	{ "HTTP_REFERER", HDR_referer },
+ 	{ "HTTP_USER_AGENT", HDR_user_agent },

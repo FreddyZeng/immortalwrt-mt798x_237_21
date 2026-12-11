@@ -60,34 +60,39 @@ eqos_dhcp_rules() {
 	) | iptables-restore --wait=10 --noflush || return 1
 
 	if [ "$ipv6" = 1 ]; then
-		local v6_cnt v6_jump=""
-		if ! ip6tables -t mangle -C eqos -j eqos_dhcp 2>/dev/null; then
-			v6_cnt="$(ip6tables -t mangle -S eqos 2>/dev/null | grep -c '^-A eqos ' || true)"
-			if [ "${v6_cnt:-0}" -ge 3 ]; then
-				v6_jump='-I eqos 4 -j eqos_dhcp'
-			else
-				v6_jump='-A eqos -j eqos_dhcp'
+		if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1) &&
+		   command -v ip6tables-restore >/dev/null 2>&1; then
+			local v6_cnt v6_jump=""
+			if ! ip6tables -t mangle -C eqos -j eqos_dhcp 2>/dev/null; then
+				v6_cnt="$(ip6tables -t mangle -S eqos 2>/dev/null | grep -c '^-A eqos ' || true)"
+				if [ "${v6_cnt:-0}" -ge 3 ]; then
+					v6_jump='-I eqos 4 -j eqos_dhcp'
+				else
+					v6_jump='-A eqos -j eqos_dhcp'
+				fi
 			fi
+			(
+				echo '*mangle'
+				echo ':eqos_dhcp - [0:0]'
+				echo '-F eqos_dhcp'
+				[ -z "$v6_jump" ] || echo "$v6_jump"
+				while read -r ip mac mark; do
+					echo "-A eqos_dhcp -m mac --mac-source $mac -j MARK --set-xmark $mark/0x3f"
+				done < "$pairs"
+				echo 'COMMIT'
+			) | ip6tables-restore --wait=10 --noflush || return 1
 		fi
-		(
-			echo '*mangle'
-			echo ':eqos_dhcp - [0:0]'
-			echo '-F eqos_dhcp'
-			[ -z "$v6_jump" ] || echo "$v6_jump"
+		if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
+			ebtables -t nat -N eqos_dhcp 2>/dev/null || true
+			ebtables -t nat -F eqos_dhcp || return 1
 			while read -r ip mac mark; do
-				echo "-A eqos_dhcp -m mac --mac-source $mac -j MARK --set-xmark $mark/0x3f"
+				ebtables -t nat -A eqos_dhcp -p ipv6 -d "$mac" -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || return 1
+				ebtables -t nat -A eqos_dhcp -p ipv6 -d "$mac" -j mark --mark-or "$((mark + 32))" --mark-target CONTINUE || return 1
 			done < "$pairs"
-			echo 'COMMIT'
-		) | ip6tables-restore --wait=10 --noflush || return 1
-		ebtables -t nat -N eqos_dhcp 2>/dev/null || true
-		ebtables -t nat -F eqos_dhcp || return 1
-		while read -r ip mac mark; do
-			ebtables -t nat -A eqos_dhcp -p ipv6 -d "$mac" -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || return 1
-			ebtables -t nat -A eqos_dhcp -p ipv6 -d "$mac" -j mark --mark-or "$((mark + 32))" --mark-target CONTINUE || return 1
-		done < "$pairs"
-		if ! ebtables -t nat -L eqos 2>/dev/null | grep -qE -- '-j eqos_dhcp( |$)'; then
-			ebtables -t nat -I eqos 2 -p ipv6 -j eqos_dhcp 2>/dev/null ||
-				ebtables -t nat -A eqos -p ipv6 -j eqos_dhcp || return 1
+			if ! ebtables -t nat -L eqos 2>/dev/null | grep -qE -- '-j eqos_dhcp( |$)'; then
+				ebtables -t nat -I eqos 2 -p ipv6 -j eqos_dhcp 2>/dev/null ||
+					ebtables -t nat -A eqos -p ipv6 -j eqos_dhcp || return 1
+			fi
 		fi
 	fi
 

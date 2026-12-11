@@ -96,7 +96,7 @@ loadbalance pppoe-wan,pppoe-wan2 "$test_dir/clients"
 assert "-4 route replace default dev pppoe-wan proto static table 200" "$test_dir/calls"
 assert "-4 route replace default via 203.0.113.2 dev pppoe-wan2 proto static table 210" "$test_dir/calls"
 assert "-A PREROUTING -i br-lan -j eqos_wan" "$TEST_RULES"
-assert "-A eqos_wan -m mark --mark 0 -s 192.0.2.8/32 -j MARK --set-mark 21" "$TEST_RULES"
+assert "-A eqos_wan -m mark --mark 0/0x0f000000 -s 192.0.2.8/32 -j MARK --set-xmark 0x02000000/0x0f000000" "$TEST_RULES"
 [ -f "$TEST_ATTACHED" ]
 
 # 3. Remove one WAN: must detach (-D PREROUTING) then re-attach (-A PREROUTING)

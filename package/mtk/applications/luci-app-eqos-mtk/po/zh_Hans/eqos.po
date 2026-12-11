@@ -76,7 +76,7 @@ msgstr "启用 IPv6 硬件 QoS"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:110
 msgid "MAC address (IPv6 / VIP MAC)"
-msgstr "MAC 地址（IPv6 匹配，可选）"
+msgstr "MAC 地址（IPv6 / VIP MAC 匹配，可选）"
 
 #: package/mtk/applications/luci-app-eqos-mtk/htdocs/luci-static/resources/view/eqos.js:27
 msgid "Multi-WAN load balance (IPv4)"

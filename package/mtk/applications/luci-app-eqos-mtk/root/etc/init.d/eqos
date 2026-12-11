@@ -6,9 +6,9 @@ USE_PROCD=1
 
 extra_command "dhcp_reconcile" "Refresh EQOS classification from current DHCP leases"
 
-EQOS_LOCK="/var/lock/eqos_init.lock"
-EQOS_STATE="/var/run/eqos"
-BOOT_DIAG_LOG="/var/log/boot_net_diag.log"
+: "${EQOS_LOCK:=/var/lock/eqos_init.lock}"
+: "${EQOS_STATE:=/var/run/eqos}"
+: "${BOOT_DIAG_LOG:=/var/log/boot_net_diag.log}"
 
 . /lib/functions/eqos-wan.sh
 . /lib/functions/eqos-dhcp.sh
@@ -108,6 +108,15 @@ parse_device() {
 		"$(echo "${mac:--}" | tr 'A-F' 'a-f')" "${binding:--}" >> "$clients"
 }
 
+eqos_cleanup_temp_files() {
+	rm -f "$EQOS_STATE/clients-next" "$EQOS_STATE/clients-next.awk" \
+		"$EQOS_STATE/clients-next.sorted" "$EQOS_STATE/clients-next.dedup" \
+		"$EQOS_STATE/ipv4-policy" "$EQOS_STATE/ipv4-clients" \
+		"$EQOS_STATE/foe-prefixes" "$EQOS_STATE/foe-batch" \
+		"$EQOS_STATE/dhcp-leases" "$EQOS_STATE/dhcp-pairs" \
+		"$EQOS_STATE/wan-next"
+}
+
 stop_locked() {
 	local wan_policy_changed=0 affected rc=0
 	eqos_tc_stop || rc=1
@@ -136,20 +145,21 @@ stop_locked() {
 		fi
 		eqos_rebind_ipv4 "$affected" || return 1
 	fi
-	[ "$rc" = 0 ] || return "$rc"
+	[ "$rc" = 0 ] || { eqos_cleanup_temp_files; return "$rc"; }
 	rm -f "$EQOS_STATE/installing" "$EQOS_STATE/clients" "$EQOS_STATE/dhcp-applied"
+	eqos_cleanup_temp_files
 	log_boot_diag "policy stopped"
 }
 
 apply_locked() {
 	local enabled download upload interfaces ipv6 smarthqos lan_tc_enabled game_udp_exclude_ports i
-	local clients="$EQOS_STATE/clients-next" device_error=0
+	local clients="$EQOS_STATE/clients-next" device_error=0 tc_status="ok"
 	local ip dl up kind mac binding previous="$EQOS_STATE/clients"
 	local affected wan_policy_changed=0
 	config_load eqos
 	config_get_bool enabled config enabled 0
 	if [ "$enabled" != 1 ]; then
-		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ] || [ -f "$EQOS_TC_STATE" ] || ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1; then
+		if [ -f "$EQOS_STATE/clients" ] || [ -f "$EQOS_STATE/installing" ] || [ -s "$EQOS_STATE/wan-routes" ] || [ -f "$EQOS_TC_STATE" ] || ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1 || eqos_tc_has_orphan_root; then
 			stop_locked
 		fi
 		return $?
@@ -170,6 +180,11 @@ apply_locked() {
 		none) game_udp_exclude_ports="" ;;
 	esac
 
+	download="$(printf '%s' "$download" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	upload="$(printf '%s' "$upload" | sed 's/^[ 	]*//; s/[ 	]*$//')"
+	[ -n "$download" ] || download=0
+	[ -n "$upload" ] || upload=0
+
 	case "$download:$upload" in
 		*[!0-9:]*|:*|*:)
 			log_boot_diag "invalid global bandwidth configuration (download=$download upload=$upload), keeping previous policy"
@@ -182,6 +197,7 @@ apply_locked() {
 	: > "$clients" || return 1
 	config_foreach parse_device device
 	if [ "$device_error" = 1 ]; then
+		eqos_cleanup_temp_files
 		log_boot_diag "invalid device configuration, keeping previous policy"
 		return 1
 	fi
@@ -292,7 +308,11 @@ apply_locked() {
 	eqos_ipv4_rules "$clients" "$smarthqos" 1 "$game_udp_exclude_ports" || return 1
 	eqos_publish_ipv4_policy || return 1
 	eqos_sync_vip_macs "$clients" "$ipv6" || return 1
-	eqos_tc_apply "$clients" "$lan_tc_enabled" || return 1
+	if ! eqos_tc_apply "$clients" "$lan_tc_enabled"; then
+		tc_status="degraded"
+		logger -t eqos -p daemon.err "eqos_tc_apply failed; degrading gracefully while keeping hardware HNAT QDMA / VIP / Game / Multi-WAN QoS active" 2>/dev/null || true
+		log_boot_diag "eqos_tc_apply failed; keeping hardware HNAT QoS active"
+	fi
 	echo 1 > /sys/kernel/debug/hnat/qos_toggle || return 1
 	if [ "$smarthqos" = 1 ]; then
 		eqos_dhcp_rules "$clients" "$ipv6" || return 1
@@ -311,7 +331,8 @@ apply_locked() {
 	mv -f "$clients" "$EQOS_STATE/clients" || return 1
 	echo "$smarthqos $ipv6" > "$EQOS_STATE/active" || return 1
 	rm -f "$EQOS_STATE/installing"
-	log_boot_diag "policy applied (smarthqos=$smarthqos ipv6=$ipv6 lan_tc=$lan_tc_enabled)"
+	eqos_cleanup_temp_files
+	log_boot_diag "policy applied (smarthqos=$smarthqos ipv6=$ipv6 lan_tc=$lan_tc_enabled tc_status=$tc_status)"
 }
 
 start_service() {
@@ -323,6 +344,8 @@ start_service() {
 		log_boot_diag "policy apply failed (rc=$rc)"
 		if [ -f "$EQOS_STATE/installing" ]; then
 			stop_locked || log_boot_diag "failed to detach partial policy; retry required"
+		else
+			eqos_cleanup_temp_files
 		fi
 	fi
 	eqos_unlock
@@ -352,6 +375,7 @@ dhcp_reconcile() {
 			eqos_dhcp_rules "$EQOS_STATE/clients" "$ipv6" || rc=1
 		fi
 	fi
+	eqos_cleanup_temp_files
 	eqos_unlock
 	return "$rc"
 }

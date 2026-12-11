@@ -86,20 +86,24 @@ cleanup_ipv6_mac_rules() {
     local d
     [ -n "$mac" ] || return 0
 
-    for d in 0 $(seq 2 31); do
-        while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
-            -j MARK --set-xmark "$d/0x3f" 2>/dev/null; do :; done
-        while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
-            -j MARK --set-mark "$d" 2>/dev/null; do :; done
-    done
-    while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
-        -j mark --mark-and 0xffffffc0 --mark-target CONTINUE 2>/dev/null; do :; done
-    for d in 32 $(seq 34 63); do
+    if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
+        for d in 0 $(seq 2 31); do
+            while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
+                -j MARK --set-xmark "$d/0x3f" 2>/dev/null; do :; done
+            while ip6tables -t mangle -D eqos -m mac --mac-source "$mac" \
+                -j MARK --set-mark "$d" 2>/dev/null; do :; done
+        done
+    fi
+    if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
         while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
-            -j mark --mark-or "$d" --mark-target CONTINUE 2>/dev/null; do :; done
-        while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
-            -j mark --mark-set "$d" 2>/dev/null; do :; done
-    done
+            -j mark --mark-and 0xffffffc0 --mark-target CONTINUE 2>/dev/null; do :; done
+        for d in 32 $(seq 34 63); do
+            while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
+                -j mark --mark-or "$d" --mark-target CONTINUE 2>/dev/null; do :; done
+            while ebtables -t nat -D eqos -p ipv6 -d "$mac" \
+                -j mark --mark-set "$d" 2>/dev/null; do :; done
+        done
+    fi
 }
 
 stop_queues() {
@@ -251,12 +255,16 @@ case "$1" in
         fi
         if [ "$ipv6" = 1 ] && [ -n "$macaddr" ]; then
             cleanup_ipv6_mac_rules "$macaddr"
-            ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
-                -j MARK --set-xmark "$up_qid/0x3f" || exit 1
-            ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
-                -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || exit 1
-            ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
-                -j mark --mark-or "$dl_qid" --mark-target CONTINUE || exit 1
+            if (unset -f ip6tables 2>/dev/null; command -v ip6tables >/dev/null 2>&1); then
+                ip6tables -t mangle -A eqos -m mac --mac-source "$macaddr" \
+                    -j MARK --set-xmark "$up_qid/0x3f" || exit 1
+            fi
+            if (unset -f ebtables 2>/dev/null; command -v ebtables >/dev/null 2>&1); then
+                ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
+                    -j mark --mark-and 0xffffffc0 --mark-target CONTINUE || exit 1
+                ebtables -t nat -A eqos -p ipv6 -d "$macaddr" \
+                    -j mark --mark-or "$dl_qid" --mark-target CONTINUE || exit 1
+            fi
         fi
         ;;
 

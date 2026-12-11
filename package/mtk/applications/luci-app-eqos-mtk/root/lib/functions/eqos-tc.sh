@@ -61,23 +61,139 @@ eqos_tc_dev_mtu() {
 	printf '%s\n' "$mtu"
 }
 
-eqos_tc_lan_subnets() {
-	local dev="$1" subnets=""
-	subnets="$(ip -4 route show dev "$dev" proto kernel scope link 2>/dev/null | awk '
-		function valid_cidr(c, parts, ip_p, n, i, plen) {
-			if (split(c, parts, "/") != 2) return 0
-			if (parts[2] !~ /^[0-9]+$/) return 0
-			plen = parts[2] + 0
-			if (plen < 1 || plen > 32) return 0
-			n = split(parts[1], ip_p, ".")
-			if (n != 4) return 0
-			for (i = 1; i <= 4; i++) {
-				if (ip_p[i] !~ /^[0-9]+$/ || ip_p[i] + 0 > 255) return 0
+eqos_tc_iface_devs() {
+	local iface="$1" dev=""
+	eqos_tc_valid_dev_name "$iface" || return 0
+	if command -v ubus >/dev/null 2>&1 && command -v jsonfilter >/dev/null 2>&1; then
+		ubus call "network.interface.$iface" status 2>/dev/null |
+			jsonfilter -e '@.l3_device' -e '@.device' 2>/dev/null |
+			while read -r dev; do
+				eqos_tc_valid_dev_name "$dev" && printf '%s\n' "$dev"
+			done
+	fi
+	if command -v uci >/dev/null 2>&1; then
+		dev="$(uci -q get "network.$iface.device" 2>/dev/null)"
+		eqos_tc_valid_dev_name "$dev" && printf '%s\n' "$dev"
+		for dev in $(uci -q get "network.$iface.ifname" 2>/dev/null); do
+			eqos_tc_valid_dev_name "$dev" && printf '%s\n' "$dev"
+		done
+	fi
+}
+
+eqos_tc_fw_zone_items() {
+	local mode="$1"
+	command -v uci >/dev/null 2>&1 || return 0
+	uci -q show firewall 2>/dev/null | awk -v mode="$mode" -v sq="'" '
+		function emit_list(prefix, raw, parts, n, i, tok) {
+			n = split(raw, parts, /[ \t]+/)
+			for (i = 1; i <= n; i++) {
+				tok = parts[i]
+				if (tok ~ /^[a-zA-Z0-9_.:-]+$/ && !seen[prefix ":" tok]++)
+					print prefix ":" tok
 			}
-			return 1
 		}
-		valid_cidr($1) && !seen[$1]++ { print $1 }
-	')"
+		{
+			eq = index($0, "=")
+			if (eq <= 1) next
+			lhs = substr($0, 1, eq - 1)
+			rhs = substr($0, eq + 1)
+			gsub(sq, "", rhs)
+			gsub(/"/, "", rhs)
+			if (substr(lhs, 1, 9) != "firewall.") next
+			rest = substr(lhs, 10)
+			dot = index(rest, ".")
+			if (dot == 0) {
+				if (rhs == "zone") is_zone[rest] = 1
+				next
+			}
+			sec = substr(rest, 1, dot - 1)
+			opt = substr(rest, dot + 1)
+			if (opt == "name") zname[sec] = rhs
+			else if (opt == "network") znet[sec] = znet[sec] " " rhs
+			else if (opt == "device") zdev[sec] = zdev[sec] " " rhs
+		}
+		END {
+			for (sec in is_zone) {
+				if (mode == "lan" && zname[sec] == "lan") {
+					emit_list("net", znet[sec])
+					emit_list("dev", zdev[sec])
+				} else if (mode == "wan" && zname[sec] ~ /^wan/) {
+					emit_list("net", znet[sec])
+					emit_list("dev", zdev[sec])
+				}
+			}
+		}
+	'
+}
+
+eqos_tc_wan_excluded_devs() {
+	local iface item kind val
+	{
+		ip -4 route show default 2>/dev/null | awk '{
+			for (i = 1; i < NF; i++) if ($i == "dev") print $(i + 1)
+		}'
+		if [ -r "$EQOS_STATE/wan-routes" ]; then
+			awk 'NF >= 4 && $4 != "-" { print $4 }' "$EQOS_STATE/wan-routes"
+		fi
+		if command -v uci >/dev/null 2>&1; then
+			for iface in $(uci -q get eqos.config.interface 2>/dev/null | tr ',' ' '); do
+				eqos_tc_valid_dev_name "$iface" && printf '%s\n' "$iface"
+				eqos_tc_iface_devs "$iface"
+			done
+		fi
+		for item in $(eqos_tc_fw_zone_items wan); do
+			kind="${item%%:*}"
+			val="${item#*:}"
+			if [ "$kind" = "dev" ]; then
+				eqos_tc_valid_dev_name "$val" && printf '%s\n' "$val"
+			elif [ "$kind" = "net" ]; then
+				eqos_tc_valid_dev_name "$val" && printf '%s\n' "$val"
+				eqos_tc_iface_devs "$val"
+			fi
+		done
+	} | awk 'NF && $0 ~ /^[a-zA-Z0-9_.:-]+$/ && !seen[$0]++'
+}
+
+eqos_tc_is_excluded_dev() {
+	local dev="$1" excluded_list="$2" ex
+	case "$dev" in
+		""|lo|wan|wan*|br-wan|br-wan*|eth1|eth1*|pppoe*|wwan*|tun*|tap*|zt*|tailscale*|wg*|ifb*)
+			return 0 ;;
+	esac
+	for ex in $excluded_list; do
+		[ "$dev" = "$ex" ] && return 0
+	done
+	return 1
+}
+
+eqos_tc_dev_subnets() {
+	local dev="$1" all_routes="${2:-}" subnets=""
+	subnets="$(
+		{
+			ip -4 route show dev "$dev" proto kernel scope link 2>/dev/null
+			if [ -n "$all_routes" ]; then
+				printf '%s\n' "$all_routes" | awk -v d="$dev" '{
+					for (i = 2; i < NF; i++) {
+						if ($i == "dev" && $(i + 1) == d) { print $1; break }
+					}
+				}'
+			fi
+		} | awk '
+			function valid_cidr(c, parts, ip_p, n, i, plen) {
+				if (split(c, parts, "/") != 2) return 0
+				if (parts[2] !~ /^[0-9]+$/) return 0
+				plen = parts[2] + 0
+				if (plen < 1 || plen > 32) return 0
+				n = split(parts[1], ip_p, ".")
+				if (n != 4) return 0
+				for (i = 1; i <= 4; i++) {
+					if (ip_p[i] !~ /^[0-9]+$/ || ip_p[i] + 0 > 255) return 0
+				}
+				return 1
+			}
+			valid_cidr($1) && !seen[$1]++ { print $1 }
+		'
+	)"
 	if [ -z "$subnets" ]; then
 		subnets="$(ip -o -4 addr show dev "$dev" scope global 2>/dev/null | awk '
 			function norm_cidr(c, parts, ip_p, n, i, k, plen, bits, step, out) {
@@ -115,40 +231,171 @@ eqos_tc_lan_subnets() {
 	[ -z "$subnets" ] || printf '%s\n' "$subnets"
 }
 
+eqos_tc_lan_subnets() {
+	local dev="$1" excluded_devs="" all_routes="" cand_devs="" subnets=""
+	local item kind val d
+	excluded_devs="$(eqos_tc_wan_excluded_devs)"
+	all_routes="$(ip -4 route show proto kernel scope link 2>/dev/null || true)"
+
+	cand_devs="$(
+		{
+			eqos_tc_valid_dev_name "$dev" && printf '%s\n' "$dev"
+			for item in $(eqos_tc_fw_zone_items lan); do
+				kind="${item%%:*}"
+				val="${item#*:}"
+				if [ "$kind" = "dev" ]; then
+					eqos_tc_valid_dev_name "$val" && printf '%s\n' "$val"
+				elif [ "$kind" = "net" ]; then
+					eqos_tc_iface_devs "$val"
+				fi
+			done
+			printf '%s\n' "$all_routes" | awk -v base="$dev" '{
+				for (i = 2; i < NF; i++) {
+					if ($i == "dev") {
+						d = $(i + 1)
+						if (substr(d, 1, 3) == "br-" || (base != "" && substr(d, 1, length(base) + 1) == base "."))
+							print d
+						break
+					}
+				}
+			}'
+		} | awk 'NF && !seen[$0]++'
+	)"
+
+	subnets="$(
+		for d in $cand_devs; do
+			eqos_tc_valid_dev_name "$d" || continue
+			eqos_tc_is_excluded_dev "$d" "$excluded_devs" && continue
+			eqos_tc_dev_subnets "$d" "$all_routes"
+		done | awk 'NF && !seen[$0]++'
+	)"
+
+	if [ -z "$subnets" ]; then
+		logger -p daemon.warn -t eqos-tc "no LAN IPv4 subnets found for $dev (early boot?); LAN-to-LAN bypass skipped until interface update" 2>/dev/null || true
+		return 0
+	fi
+	printf '%s\n' "$subnets"
+}
+
+eqos_tc_is_lan_hotplug() {
+	local iface="$1" dev="$2" excluded_devs="" lan_dev="" item kind val
+	excluded_devs="$(eqos_tc_wan_excluded_devs)"
+	if [ -n "$dev" ] && eqos_tc_is_excluded_dev "$dev" "$excluded_devs"; then
+		return 1
+	fi
+	if [ "$iface" != "lan" ] && eqos_tc_is_excluded_dev "$iface" "$excluded_devs"; then
+		return 1
+	fi
+	if [ "$iface" = "lan" ]; then
+		return 0
+	fi
+	lan_dev="$(eqos_tc_lan_dev 2>/dev/null || true)"
+	if [ -n "$dev" ] && [ -n "$lan_dev" ] && [ "$dev" = "$lan_dev" ]; then
+		return 0
+	fi
+	if [ -n "$dev" ]; then
+		case "$dev" in
+			br-*) return 0 ;;
+		esac
+		if [ -n "$lan_dev" ]; then
+			case "$dev" in
+				"$lan_dev".*) return 0 ;;
+			esac
+		fi
+	fi
+	for item in $(eqos_tc_fw_zone_items lan); do
+		kind="${item%%:*}"
+		val="${item#*:}"
+		if [ "$kind" = "net" ] && [ -n "$iface" ] && [ "$iface" = "$val" ]; then
+			return 0
+		fi
+		if [ "$kind" = "dev" ] && [ -n "$dev" ] && [ "$dev" = "$val" ]; then
+			return 0
+		fi
+	done
+	return 1
+}
+
+eqos_tc_clients_has_limited() {
+	local clients_file="${1:-$EQOS_STATE/clients}"
+	[ -r "$clients_file" ] || return 1
+	awk '$1 != "-" && $4 == "limited" && ($2 + 0 > 0 || $3 + 0 > 0) { found = 1; exit } END { exit !found }' "$clients_file"
+}
+
+eqos_tc_is_owned_root() {
+	local dev="$1" qdisc_out="" class_out=""
+	eqos_tc_valid_dev_name "$dev" || return 1
+	command -v tc >/dev/null 2>&1 || return 1
+	qdisc_out="$(tc qdisc show dev "$dev" 2>/dev/null)" || return 1
+	# Verify root qdisc is handle 1: HTB with default 1 (never touch SQM cake or unrelated qdiscs).
+	printf '%s\n' "$qdisc_out" | grep -Eq '^qdisc htb 1: root .*default (0x)?1( |$)' || return 1
+	# Secondary ownership check: eqos r2q 100 signature or eqos 1:1 bypass class rate.
+	if printf '%s\n' "$qdisc_out" | grep -Eq '^qdisc htb 1: root .*r2q 100 default (0x)?1( |$)'; then
+		return 0
+	fi
+	class_out="$(tc class show dev "$dev" classid 1:1 2>/dev/null || true)"
+	if printf '%s\n' "$class_out" | grep -Eq 'rate (2500Mbit|2\.5Gbit|2500000Kbit|10000Mbit|10Gbit)( |$)'; then
+		return 0
+	fi
+	return 1
+}
+
+eqos_tc_has_orphan_root() {
+	local cur_lan_dev=""
+	cur_lan_dev="$(eqos_tc_lan_dev 2>/dev/null || true)"
+	[ -n "$cur_lan_dev" ] && eqos_tc_is_owned_root "$cur_lan_dev"
+}
+
 eqos_tc_write_state() {
 	local lan_dev="$1" has_dl="$2" has_ul="$3" dl_count="$4" ul_count="$5"
+	local tmp_state="$EQOS_TC_STATE.tmp.$$"
 	mkdir -p "$EQOS_STATE" || return 1
-	cat > "$EQOS_TC_STATE.tmp" <<EOF || { rm -f "$EQOS_TC_STATE.tmp"; return 1; }
+	cat > "$tmp_state" <<EOF || { rm -f "$tmp_state"; return 1; }
 lan_dev=$lan_dev
 has_dl=$has_dl
 has_ul=$has_ul
 dl_count=$dl_count
 ul_count=$ul_count
 EOF
-	mv -f "$EQOS_TC_STATE.tmp" "$EQOS_TC_STATE" || { rm -f "$EQOS_TC_STATE.tmp"; return 1; }
+	mv -f "$tmp_state" "$EQOS_TC_STATE" || { rm -f "$tmp_state"; return 1; }
 }
 
 eqos_tc_stop() {
-	local state_lan_dev="" state_has_dl="" state_has_ul="" cur_lan_dev=""
+	local state_lan_dev="" state_has_dl="" state_has_ul=""
+	local state_valid=0 cur_lan_dev="" target_dev=""
 
 	if [ -r "$EQOS_TC_STATE" ]; then
 		state_lan_dev="$(awk -F= '$1 == "lan_dev" { print $2; exit }' "$EQOS_TC_STATE")"
 		state_has_dl="$(awk -F= '$1 == "has_dl" { print $2; exit }' "$EQOS_TC_STATE")"
 		state_has_ul="$(awk -F= '$1 == "has_ul" { print $2; exit }' "$EQOS_TC_STATE")"
-		if eqos_tc_valid_dev_name "$state_lan_dev" && ip link show dev "$state_lan_dev" >/dev/null 2>&1; then
-			if [ "$state_has_dl" != "0" ]; then
-				tc qdisc del dev "$state_lan_dev" root 2>/dev/null || true
-			fi
-			if [ "$state_has_ul" != "0" ]; then
-				tc qdisc del dev "$state_lan_dev" ingress 2>/dev/null || true
+		if eqos_tc_valid_dev_name "$state_lan_dev" &&
+		   { [ "$state_has_dl" = "0" ] || [ "$state_has_dl" = "1" ]; } &&
+		   { [ "$state_has_ul" = "0" ] || [ "$state_has_ul" = "1" ]; }; then
+			state_valid=1
+			if ip link show dev "$state_lan_dev" >/dev/null 2>&1; then
+				if [ "$state_has_dl" = "1" ]; then
+					tc qdisc del dev "$state_lan_dev" root 2>/dev/null || true
+				fi
+				if [ "$state_has_ul" = "1" ]; then
+					tc qdisc del dev "$state_lan_dev" ingress 2>/dev/null || true
+				fi
 			fi
 		fi
-	elif ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1; then
+	fi
+
+	if [ "$state_valid" != "1" ]; then
 		cur_lan_dev="$(eqos_tc_lan_dev 2>/dev/null || true)"
-		if [ -n "$cur_lan_dev" ] &&
-		   tc filter show dev "$cur_lan_dev" parent ffff: 2>/dev/null | grep -qF "$EQOS_IFB_DEV"; then
-			tc qdisc del dev "$cur_lan_dev" ingress 2>/dev/null || true
-		fi
+		for target_dev in "$state_lan_dev" "$cur_lan_dev"; do
+			eqos_tc_valid_dev_name "$target_dev" || continue
+			ip link show dev "$target_dev" >/dev/null 2>&1 || continue
+			if eqos_tc_is_owned_root "$target_dev"; then
+				tc qdisc del dev "$target_dev" root 2>/dev/null || true
+			fi
+			if tc filter show dev "$target_dev" parent ffff: 2>/dev/null | grep -qF "$EQOS_IFB_DEV"; then
+				tc qdisc del dev "$target_dev" ingress 2>/dev/null || true
+			fi
+			[ "$target_dev" != "$cur_lan_dev" ] || break
+		done
 	fi
 
 	if ip link show dev "$EQOS_IFB_DEV" >/dev/null 2>&1; then
@@ -156,7 +403,7 @@ eqos_tc_stop() {
 		ip link del dev "$EQOS_IFB_DEV" 2>/dev/null || true
 	fi
 
-	rm -f "$EQOS_TC_STATE" "$EQOS_TC_STATE.tmp" "$EQOS_STATE/tc-entries" "$EQOS_STATE/tc-batch"
+	rm -f "$EQOS_TC_STATE" "$EQOS_TC_STATE.tmp" "$EQOS_TC_STATE.tmp".* "$EQOS_STATE/tc-entries" "$EQOS_STATE/tc-batch"
 	return 0
 }
 
@@ -164,6 +411,7 @@ eqos_tc_apply() {
 	local clients="${1:-/dev/null}" lan_tc_enabled="${2:-1}"
 	local entries="$EQOS_STATE/tc-entries" batch="$EQOS_STATE/tc-batch"
 	local lan_dev mtu subnets cidr bypass
+	local quantum root_quantum htb_mtu burst
 	local has_dl=0 has_ul=0 dl_count=0 ul_count=0
 	local idx cid ip dl up
 
@@ -244,6 +492,18 @@ eqos_tc_apply() {
 		return 1
 	}
 	subnets="$(eqos_tc_lan_subnets "$lan_dev")"
+	mtu="$(eqos_tc_dev_mtu "$lan_dev" 2>/dev/null || true)"
+	quantum=1514
+	htb_mtu=""
+	if [ -n "$mtu" ]; then
+		quantum=$((mtu + 14))
+		[ "$quantum" -lt 1514 ] && quantum=1514
+		if [ "$mtu" -gt 1500 ]; then
+			htb_mtu=$((mtu + 100))
+		fi
+	fi
+	root_quantum=60000
+	[ "$quantum" -gt "$root_quantum" ] && root_quantum="$quantum"
 
 	# 1. Download direction (egress on br-lan root HTB) - attached only when has_dl=1.
 	if [ "$has_dl" = 1 ]; then
@@ -260,7 +520,11 @@ eqos_tc_apply() {
 		}
 
 		{
-			printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit quantum 60000\n' "$lan_dev"
+			if [ -n "$htb_mtu" ]; then
+				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit mtu %s quantum %s\n' "$lan_dev" "$htb_mtu" "$root_quantum"
+			else
+				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit quantum %s\n' "$lan_dev" "$root_quantum"
+			fi
 			printf 'qdisc add dev %s parent 1:1 handle 2: fq_codel\n' "$lan_dev"
 			for cidr in $subnets; do
 				printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip src %s flowid 1:1\n' "$lan_dev" "$cidr"
@@ -273,7 +537,12 @@ eqos_tc_apply() {
 				[ -n "$ip" ] && [ "$dl" -gt 0 ] || continue
 				cid="$(printf '%x' "$idx")"
 				idx=$((idx + 1))
-				printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum 1514\n' "$lan_dev" "$cid" "$dl" "$dl"
+				if [ -n "$htb_mtu" ]; then
+					burst=$((dl + dl / 4 + htb_mtu))
+					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit mtu %s burst %s cburst %s quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$htb_mtu" "$burst" "$burst" "$quantum"
+				else
+					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum %s\n' "$lan_dev" "$cid" "$dl" "$dl" "$quantum"
+				fi
 				printf 'qdisc add dev %s parent 1:%s handle %s: fq_codel\n' "$lan_dev" "$cid" "$cid"
 				printf 'filter add dev %s parent 1: protocol ip prio 2 u32 match ip dst %s/32 flowid 1:%s\n' "$lan_dev" "$ip" "$cid"
 			done < "$entries"
@@ -302,7 +571,6 @@ eqos_tc_apply() {
 			fi
 		fi
 
-		mtu="$(eqos_tc_dev_mtu "$lan_dev" 2>/dev/null || true)"
 		if [ -n "$mtu" ]; then
 			if ! ip link set dev "$EQOS_IFB_DEV" mtu "$mtu"; then
 				eqos_tc_log "failed to sync MTU=$mtu on $EQOS_IFB_DEV"
@@ -320,14 +588,23 @@ eqos_tc_apply() {
 		# Build complete HTB tree + filters on ifb4eqos BEFORE enabling ingress redirect.
 		{
 			printf 'qdisc add dev %s root handle 1: htb default 1 r2q 100\n' "$EQOS_IFB_DEV"
-			printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit quantum 60000\n' "$EQOS_IFB_DEV"
+			if [ -n "$htb_mtu" ]; then
+				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit mtu %s quantum %s\n' "$EQOS_IFB_DEV" "$htb_mtu" "$root_quantum"
+			else
+				printf 'class add dev %s parent 1: classid 1:1 htb rate 2500mbit ceil 2500mbit quantum %s\n' "$EQOS_IFB_DEV" "$root_quantum"
+			fi
 			printf 'qdisc add dev %s parent 1:1 handle 2: fq_codel\n' "$EQOS_IFB_DEV"
 			idx=16
 			while read -r ip dl up; do
 				[ -n "$ip" ] && [ "$up" -gt 0 ] || continue
 				cid="$(printf '%x' "$idx")"
 				idx=$((idx + 1))
-				printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum 1514\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up"
+				if [ -n "$htb_mtu" ]; then
+					burst=$((up + up / 4 + htb_mtu))
+					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit mtu %s burst %s cburst %s quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$htb_mtu" "$burst" "$burst" "$quantum"
+				else
+					printf 'class add dev %s parent 1: classid 1:%s htb rate %skbit ceil %skbit quantum %s\n' "$EQOS_IFB_DEV" "$cid" "$up" "$up" "$quantum"
+				fi
 				printf 'qdisc add dev %s parent 1:%s handle %s: fq_codel\n' "$EQOS_IFB_DEV" "$cid" "$cid"
 				printf 'filter add dev %s parent 1: protocol ip prio 1 u32 match ip src %s/32 flowid 1:%s\n' "$EQOS_IFB_DEV" "$ip" "$cid"
 			done < "$entries"
