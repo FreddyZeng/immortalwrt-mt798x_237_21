@@ -5,7 +5,9 @@
 #include <linux/types.h>
 #include <linux/rcupdate.h>
 
-#define MTK_EQOS_PROXY_VIP_MARK	0x4000U
+/* 0x4000 alone identifies the proxy, never the originating client's tier. */
+#define MTK_EQOS_PROXY_MARK	0x4000U
+#define MTK_EQOS_PROXY_VIP_MARK	0x20004000U
 #define MTK_EQOS_IPV6_VIP_MARK	0x10000000U
 
 struct iphdr;
@@ -43,6 +45,14 @@ bool mtk_eqos_ipv4_game_udp(const struct sk_buff *skb,
 			  const struct iphdr *iph, int nhoff);
 bool mtk_eqos_mac_is_vip(const u8 *mac);
 bool mtk_eqos_proxy_vip_enabled(void);
+/* Do not assemble a VIP identity from two unrelated partial marks. */
+static inline bool mtk_eqos_proxy_mark(u32 packet, u32 connection)
+{
+	u32 mark = (packet & MTK_EQOS_PROXY_MARK) ? packet : connection;
+
+	return (mark & MTK_EQOS_PROXY_VIP_MARK) == MTK_EQOS_PROXY_VIP_MARK &&
+	       mtk_eqos_proxy_vip_enabled();
+}
 bool mtk_eqos_trace_enabled(void);
 bool mtk_eqos_qos_is_active(void);
 void mtk_eqos_set_qos_active(bool active);

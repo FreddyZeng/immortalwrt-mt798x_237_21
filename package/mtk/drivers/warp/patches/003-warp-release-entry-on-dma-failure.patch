@@ -1,0 +1,49 @@
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -364,8 +364,6 @@
+ 		return -1;
+ 
+ 	memset(&warp->wdma.res_ctrl, 0, sizeof(warp->wdma.res_ctrl));
+-	/* register warp msg */
+-	warp_msg_init(warp->idx);
+ 
+ 	/*pre-allocate wifi information*/
+ 	wifi = &warp->wifi;
+@@ -379,6 +377,7 @@
+ 			dev_info(&pdev->dev, "Using 32bit DMA for streaming map\n");
+ 		} else {
+ 			dev_err(&pdev->dev, "No usable streaming DMA configuration, aborting\n");
++			warp_entry_release_pdev(warp);
+ 			return -1;
+ 		}
+ 	} else {
+@@ -386,6 +385,7 @@
+ 			dev_info(&pdev->dev, "Using 32bit DMA for streaming map\n");
+ 		} else {
+ 			dev_err(&pdev->dev, "No usable streaming DMA configuration, aborting\n");
++			warp_entry_release_pdev(warp);
+ 			return -1;
+ 		}
+ 	}
+@@ -398,6 +398,7 @@
+ 			dev_info(&pdev->dev, "Using 32bit DMA for coherent map\n");
+ 		} else {
+ 			dev_err(&pdev->dev, "No usable coherent DMA configuration, aborting\n");
++			warp_entry_release_pdev(warp);
+ 			return -1;
+ 		}
+ 	} else {
+@@ -406,9 +407,13 @@
+ 		} else {
+ 
+ 			dev_err(&pdev->dev, "No usable coherent DMA configuration, aborting\n");
++			warp_entry_release_pdev(warp);
+ 			return -1;
+ 		}
+ 	}
++
++	/* Failed probes do not get a remove callback. Start queues only after DMA setup. */
++	warp_msg_init(warp->idx);
+ 
+ 	/*build sw base cr mirror mapping */
+ 	warp_mtable_build_hw(warp);

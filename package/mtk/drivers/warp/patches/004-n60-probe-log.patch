@@ -1,0 +1,24 @@
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -350,6 +350,7 @@
+ 	struct warp_bus *bus = warp_bus_get();
+ 	struct warp_ctrl *warp_ctrl = warp_ctrl_get();
+ 
++	dev_info(&pdev->dev, "n60-warp phase=begin\n");
+ 	warp = warp_entry_get_by_pdev(pdev);
+ 
+ 	if (warp == NULL)
+@@ -448,6 +449,13 @@
+ 		}
+ 		warp_dbg(WARP_DBG_ERR, "%s()======WO PC LR dump======\n", __func__, heart_beat);
+ 	}
++#ifdef WED_RX_D_SUPPORT
++	dev_info(&pdev->dev, "n60-warp phase=end slot=%u wo_rc=%d irq=%u\n",
++		 (unsigned int)warp->idx, (int)ret, (unsigned int)wed->irq);
++#else
++	dev_info(&pdev->dev, "n60-warp phase=end slot=%u wo=disabled\n",
++		 (unsigned int)warp->idx);
++#endif
+ 	warp_dbg(WARP_DBG_INF, "%s(): platform device probe is done\n", __func__);
+ 	return 0;
+ }

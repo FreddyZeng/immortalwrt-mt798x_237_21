@@ -1,0 +1,94 @@
+#!/bin/sh
+# N60 Pro read-only telemetry. Keep boot and rolling samples in RAM only.
+umask 077
+dir=/tmp/n60-diag
+mkdir -p "$dir" || exit 1
+[ ! -L "$dir" ] || exit 1
+
+snapshot() {
+	read -r up rest </proc/uptime
+	ct=?; max=?
+	read -r ct </proc/sys/net/netfilter/nf_conntrack_count || ct=?
+	read -r max </proc/sys/net/netfilter/nf_conntrack_max || max=?
+	echo "uptime_s=$up ct=$ct/$max"
+	awk '/^cpu /{print "cpu_ticks user=" $2 " nice=" $3 " system=" $4 " idle=" $5 " iowait=" $6 " irq=" $7 " softirq=" $8 " steal=" $9}' /proc/stat
+	awk '/^MemAvailable:/{print "mem_kb=" $2}' /proc/meminfo
+	awk 'NR<=8{print "core=" NR-1 " softnet_hex processed=" $1 " dropped=" $2 " squeeze=" $3}' /proc/net/softnet_stat
+	awk -F"[: ]+" '{sub(/^[ \t]+/,"")} $1 ~ /^(ra[0-9]+|rax[0-9]+|wlan[0-9]+|eth[0-9]+|wan|br-lan|pppoe-wan)$/ {
+		print $1 " rx_bytes=" $2 " rx_pkts=" $3 " rx_err=" $4 " rx_drop=" $5 " tx_bytes=" $10 " tx_pkts=" $11 " tx_err=" $12 " tx_drop=" $13
+	}' /proc/net/dev
+	found=0
+	for dev in /sys/bus/platform/devices/*; do
+		case "$dev" in *wed*|*warp*) ;; *) continue ;; esac
+		[ -r "$dev/of_node/compatible" ] || continue
+		compat=$(tr '\000' ' ' < "$dev/of_node/compatible")
+		driver=$(readlink "$dev/driver") || driver=unbound
+		echo "wed=$(basename "$dev") driver=$(basename "$driver") compatible=$compat"
+		found=1
+	done
+	[ "$found" = 1 ] || echo 'wed=no_matching_platform_device'
+	if command -v tc >/dev/null; then
+		tc -s qdisc show | awk '/^qdisc / {cake=($2=="cake"); if(cake)print "cake dev=" $5}
+			cake && $1 ~ /^(av_delay|pk_delay|drops|backlog)$/ {print}' | head -24
+	fi
+	dmesg | grep -E 'n60-warp phase=|phase=probe result=no_eligible_entry' | tail -8
+	dmesg | grep -F 'n60-rx source=' | tail -20
+	logread | grep -E 'n60-proxy: window_s=60 vip4=[0-9]+ ordinary4=[0-9]+ ipv6_no_identity=[0-9]+ unknown=[0-9]+' | tail -15
+}
+
+save_sample() {
+	snapshot 2>/dev/null | head -c 12288 > "$dir/new" && mv -f "$dir/new" "$dir/$1"
+}
+
+case "$1" in
+watch)
+	[ "$(cat /tmp/sysinfo/board_name 2>/dev/null)" = netcore,n60-pro ] || exit 0
+	exec 8>"$dir/watch.lock"
+	flock -n 8 || exit 0
+	save_sample boot0
+	sleep 15
+	save_sample boot1
+	sleep 30
+	save_sample boot2
+	sleep 45
+	save_sample boot3
+	i=0
+	while sleep 300; do
+		save_sample "recent$i"
+		i=$(((i+1)%6))
+	done
+	;;
+sample) snapshot 2>/dev/null ;;
+report)
+	echo '=== N60 v1 / boot and recent samples by uptime ==='
+	for f in "$dir"/boot* "$dir"/recent*; do
+		[ -f "$f" ] && cat "$f"
+	done
+	first=$(snapshot 2>/dev/null)
+	echo '=== live A ==='
+	printf '%s\n' "$first"
+	sleep 3
+	second=$(snapshot 2>/dev/null)
+	echo '=== live B ==='
+	printf '%s\n' "$second"
+	printf '%s\n%s\n' "$first" "$second" | awk '
+	function value(s) {sub(/^[^=]*=/,"",s);return s+0}
+	/^uptime_s=/ {n++; t[n]=value($1); dt=t[2]-t[1]}
+	/^cpu_ticks / {
+		for(i=2;i<=9;i++) total[n]+=value($i)
+		idle[n]=value($5)+value($6)
+		d=total[2]-total[1]
+		if(n==2 && d>0 && idle[2]>=idle[1] && idle[2]-idle[1]<=d)
+			printf "cpu_busy_pct=%.1f interval_s=%.2f\n",100*(d-idle[2]+idle[1])/d,dt
+	}
+	$2 ~ /^rx_bytes=/ {
+		if(n==1){rx[$1]=value($2);tx[$1]=value($6);err[$1]=value($4)}
+		else if(n==2 && dt>0 && ($1 in rx)){
+			r=value($2)-rx[$1];s=value($6)-tx[$1];e=value($4)-err[$1]
+			if(r<0||s<0||e<0)print $1,"counter_reset"
+			else printf "%s rx_Mbps=%.3f tx_Mbps=%.3f rx_err_delta=%.0f\n",$1,r*8/1000000/dt,s*8/1000000/dt,e
+		}
+	}'
+	;;
+*) echo 'Usage: n60-diag {report|sample|watch}' >&2; exit 1 ;;
+esac

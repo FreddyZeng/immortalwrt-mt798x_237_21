@@ -8,6 +8,7 @@ STOP=99
 boot() {
 	mkdir -p /var/log 2>/dev/null
 	echo "[$(date '+%Y-%m-%d %H:%M:%S')][+$(awk '{print $1}' /proc/uptime 2>/dev/null || echo 0)s][boot-net-diag] launching background boot-watch" >> /var/log/boot_net_diag.log 2>/dev/null
+	/usr/bin/n60-diag watch </dev/null >/dev/null 2>&1 1000>&- &
 	/usr/bin/boot-net-diag.sh boot-watch </dev/null >/dev/null 2>&1 &
 }
 

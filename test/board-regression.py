@@ -183,6 +183,47 @@ bs20() {{ : > "{tmp}/bs20"; }}
         self.assertIn('phase=mbo_reset result=ok iface=rax0', err)
         self.assertNotIn('phase=apply result=ok', err)
 
+    # Technical procfs regression only. No product journey or page transition.
+    # flow-id:
+    # bdd-id:
+    # jump-id:
+    def test_hqos_reads_complete_socket_limits(self):
+        tmp, helpers = self.fixture()
+        hqos = function_block('package/mtk/applications/mtkhqos_util/files/mtkhqos',
+                              '# Coordinate with the boot', '\nif [ ! -d $hqos_path ]')
+        hqos = hqos.replace('/var/lock', str(tmp)).replace('/proc/sys/net/core/', str(tmp) + '/')
+        rx, tx = tmp / 'rmem_max', tmp / 'wmem_max'
+        rx.write_text('262144')
+        tx.write_text('8388608')
+        _, err = self.finish(self.runner(helpers + hqos))
+        self.assertIn('key=rmem_max result=raised', err)
+        self.assertNotIn('read_failed', err)
+        self.assertEqual(rx.read_text(), '1035876\n')
+        self.assertEqual(tx.read_text(), '8388608')
+        rx.unlink()
+        for invalid in ('', '-1\n', '1\n8388608\n', '1x\n', '99999999999\n'):
+            with self.subTest(invalid=invalid):
+                tx.write_text(invalid)
+                _, err = self.finish(self.runner(helpers + hqos))
+                self.assertIn('key=rmem_max result=read_failed', err)
+                self.assertIn('key=wmem_max result=invalid_limit', err)
+                self.assertFalse(rx.exists())
+                self.assertEqual(tx.read_text(), invalid)
+
+        # A failed bulk read can still emit a partial value. Never use it.
+        rx.write_text('8388608\n')
+        tx.write_text('262144\n')
+        for _ in range(2):
+            _, err = self.finish(self.runner(helpers + 'cat() { printf 1; return 1; }\n' + hqos))
+            self.assertEqual(err.count('result=read_failed'), 2)
+            self.assertEqual(rx.read_text(), '8388608\n')
+            self.assertEqual(tx.read_text(), '262144\n')
+        _, err = self.finish(self.runner(helpers + hqos))
+        self.assertNotIn('read_failed', err)
+        self.assertIn('key=wmem_max result=raised', err)
+        self.assertEqual(rx.read_text(), '8388608\n')
+        self.assertEqual(tx.read_text(), '1035876\n')
+
     def test_hqos_never_shrinks_buffers_during_sysctl_reload(self):
         tmp, helpers = self.fixture()
         sysctl = (ROOT / 'package/base-files/files/etc/init.d/sysctl').read_text()

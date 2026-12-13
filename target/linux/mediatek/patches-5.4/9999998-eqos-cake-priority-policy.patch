@@ -25,7 +25,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  
  #define CAKE_SET_WAYS (8)
  #define CAKE_MAX_TINS (8)
-@@ -1620,232 +1625,302 @@
+@@ -1620,232 +1625,309 @@
  	}
  }
  
@@ -250,11 +250,10 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +			}
 +			if (ct && nf_ct_l3num(ct) == NFPROTO_IPV6) {
 +				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_HIT);
-+				if (ct->mark & MTK_EQOS_IPV6_VIP_MARK)
++				if (ct->mark & MTK_EQOS_PROXY_MARK)
++					proxy_vip = mtk_eqos_proxy_mark(0, ct->mark);
++				else if (ct->mark & MTK_EQOS_IPV6_VIP_MARK)
 +					v6_vip = true;
-+				else if (mtk_eqos_proxy_vip_enabled() &&
-+					 (ct->mark & MTK_EQOS_PROXY_VIP_MARK))
-+					proxy_vip = true;
 +			} else {
 +				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_MISS);
 +			}
@@ -304,7 +303,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +		/* Ingress IFB sees the WAN tuple before PREROUTING. Recover
 +		 * an existing translation even when no CT is attached yet.
 +		 */
-+		if (!ct && traffic != MTK_EQOS_VIP) {
++		if (!ct) {
 +			struct nf_conntrack_tuple tuple;
 +			struct net *net = dev_net(qdisc_dev(sch));
 +
@@ -337,13 +336,16 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +		if (ct && nf_ct_l3num(ct) == NFPROTO_IPV4) {
 +			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_CT_HIT);
 +#ifdef CONFIG_NF_CONNTRACK_MARK
-+			if (mtk_eqos_proxy_vip_enabled() &&
-+			    (ct->mark & 0x4000)) {
-+				mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_PROXY);
++			/* The bypass bit alone also belongs to ordinary clients. */
++			if (ct->mark & MTK_EQOS_PROXY_MARK) {
++				bool vip = mtk_eqos_proxy_mark(0, ct->mark);
++
++				mtk_eqos_stat_inc(vip ? MTK_EQOS_STAT_CAKE_VIP_PROXY :
++						  MTK_EQOS_STAT_CAKE_NORMAL);
 +				if (hash)
 +					nf_ct_put(ct);
 +				rcu_read_unlock();
-+				return MTK_EQOS_VIP;
++				return vip ? MTK_EQOS_VIP : MTK_EQOS_NORMAL;
 +			}
 +#endif
 +			orig = nf_ct_tuple(ct, IP_CT_DIR_ORIGINAL);
@@ -450,12 +452,12 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +		return &q->tins[0];
 +	}
 +
-+	if (q->tin_cnt > 1) {
++	if (mtk_eqos_qos_is_active() && q->tin_cnt > 1) {
 +		u32 highest = q->tin_order[q->tin_cnt - 1];
 +		u32 second = q->tin_order[q->tin_cnt - 2];
 +		enum mtk_eqos_traffic traffic;
 +
-+		if (mtk_eqos_proxy_vip_enabled() && (skb->mark & 0x4000)) {
++		if (mtk_eqos_proxy_mark(skb->mark, 0)) {
 +			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_VIP_PROXY);
 +			if (unlikely(mtk_eqos_trace_enabled()) &&
 +			    __ratelimit(&cake_eqos_rs))
@@ -464,7 +466,12 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 +			return &q->tins[highest];
 +		}
 +
-+		traffic = cake_eqos_priority(sch, skb);
++		if (skb->mark & MTK_EQOS_PROXY_MARK) {
++			mtk_eqos_stat_inc(MTK_EQOS_STAT_CAKE_NORMAL);
++			traffic = MTK_EQOS_NORMAL;
++		} else {
++			traffic = cake_eqos_priority(sch, skb);
++		}
 +		if (traffic == MTK_EQOS_VIP) {
 +			if (unlikely(mtk_eqos_trace_enabled()) &&
 +			    __ratelimit(&cake_eqos_rs))
@@ -534,16 +541,16 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
 -		if (unlikely(tin >= q->tin_cnt))
 -			tin = 0;
 -	}
-+	if (q->tin_cnt >= 4 &&
++	if (mtk_eqos_qos_is_active() && q->tin_cnt >= 4 &&
 +	    (tin == q->tin_order[q->tin_cnt - 1] ||
 +	     tin == q->tin_order[q->tin_cnt - 2]))
 +		tin = q->tin_order[q->tin_cnt - 3];
-+	else if (q->tin_cnt > 1 && tin == q->tin_order[q->tin_cnt - 1])
++	else if (mtk_eqos_qos_is_active() && q->tin_cnt > 1 && tin == q->tin_order[q->tin_cnt - 1])
 +		tin = q->tin_order[q->tin_cnt - 2];
  
  	return &q->tins[tin];
  }
-@@ -2531,26 +2606,29 @@
+@@ -2531,26 +2613,29 @@
  
  		if (i > 5) {
  			if (i == 7) {
@@ -580,7 +587,7 @@ net: preserve CAKE mode controls and share EQOS VIP/109 priority policy
  		} else if (i == 2) {
  			b->tin_quantum = 1024;
  		} else {
-@@ -2646,26 +2724,29 @@
+@@ -2646,26 +2731,29 @@
  
  		if (i > 5) {
  			if (i == 7) {

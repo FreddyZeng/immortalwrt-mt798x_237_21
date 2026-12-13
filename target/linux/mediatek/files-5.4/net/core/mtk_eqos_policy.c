@@ -148,7 +148,7 @@ EXPORT_SYMBOL_GPL(mtk_eqos_mac_is_vip);
 
 bool mtk_eqos_proxy_vip_enabled(void)
 {
-	return READ_ONCE(proxy_vip_en);
+	return READ_ONCE(proxy_vip_en) && READ_ONCE(qos_active);
 }
 EXPORT_SYMBOL_GPL(mtk_eqos_proxy_vip_enabled);
 
@@ -313,21 +313,23 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 	if (ct)
 		ct_mark = ct->mark;
 #endif
-	proxy_vip = mtk_eqos_proxy_vip_enabled() &&
-		    (((skb->mark | ct_mark) & MTK_EQOS_PROXY_VIP_MARK) != 0);
+	proxy_vip = mtk_eqos_proxy_mark(skb->mark, ct_mark);
+	/* Never classify the upstream server or WAN address as the client. */
+	if ((skb->mark | ct_mark) & MTK_EQOS_PROXY_MARK)
+		return mac_id ? (proxy_vip ? 0 : 2) : (proxy_vip ? 32 : 34);
 	v6_vip_mark = (((skb->mark | ct_mark) & MTK_EQOS_IPV6_VIP_MARK) != 0);
 
 	if (eth_type_vlan(proto)) {
 		if (skb_mac_header_was_set(skb))
 			nhoff = skb_mac_offset(skb) + ETH_HLEN;
 		if (nhoff < 0)
-			return mac_id ? (proxy_vip || v6_vip_mark ? 0 : 2) : 62;
+			return mac_id ? (v6_vip_mark ? 0 : 2) : 62;
 		while (eth_type_vlan(proto)) {
 			struct vlan_hdr vhdr, *vh;
 
 			vh = skb_header_pointer(skb, nhoff, sizeof(vhdr), &vhdr);
 			if (!vh || !--depth)
-				return mac_id ? (proxy_vip || v6_vip_mark ? 0 : 2) : 62;
+				return mac_id ? (v6_vip_mark ? 0 : 2) : 62;
 			proto = vh->h_vlan_encapsulated_proto;
 			nhoff += sizeof(vhdr);
 		}
@@ -356,7 +358,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 
 	/* WAN upload (GMAC2, mac_id != 0) */
 	if (mac_id) {
-		if (proxy_vip || v6_vip_mark)
+		if (v6_vip_mark)
 			return 0;
 
 		if (proto == htons(ETH_P_IP) && nhoff >= 0) {
@@ -415,7 +417,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 		if (!iph || iph->version != 4 || iph->ihl < 5)
 			return 62;
 
-		is_local = !proxy_vip && !v6_vip_mark &&
+		is_local = !v6_vip_mark &&
 			   mtk_eqos_ipv4_is_lan(iph->saddr) &&
 			   mtk_eqos_ipv4_is_lan(iph->daddr);
 #if IS_ENABLED(CONFIG_NF_CONNTRACK)
@@ -442,7 +444,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 
 		if (traffic == MTK_EQOS_LIMITED)
 			return 63;
-		if (traffic == MTK_EQOS_VIP || v6_vip_mark || proxy_vip)
+		if (traffic == MTK_EQOS_VIP || v6_vip_mark)
 			return 32;
 		if (traffic == MTK_EQOS_GAME &&
 		    mtk_eqos_ipv4_game_udp(skb, iph, nhoff))
@@ -462,7 +464,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 		if (!ip6h)
 			return 62;
 
-		is_local = !proxy_vip && !v6_vip_mark &&
+		is_local = !v6_vip_mark &&
 			   mtk_eqos_ipv6_is_local(&ip6h->saddr) &&
 			   mtk_eqos_ipv6_is_local(&ip6h->daddr);
 #if IS_ENABLED(CONFIG_NF_CONNTRACK)
@@ -486,7 +488,7 @@ u32 mtk_eqos_select_cpu_tx_qid(const struct sk_buff *skb, u32 mac_id)
 		 * MediaTek DSA mtk_tag_xmit() pushes the 4-byte special tag.
 		 */
 		dmac = skb_header_pointer(skb, 0, ETH_ALEN, _dmac);
-		if (v6_vip_mark || proxy_vip || (dmac && mtk_eqos_mac_is_vip(dmac)))
+		if (v6_vip_mark || (dmac && mtk_eqos_mac_is_vip(dmac)))
 			return 32;
 		return 34;
 	}
@@ -596,8 +598,11 @@ static int eqos_get_policy(char *buf, const struct kernel_param *kp)
 					 i ? " " : "",
 					 dev->traffic == MTK_EQOS_VIP ? 'v' : 'l',
 					 &addr);
-			if (len >= PAGE_SIZE - 2)
-				break;
+			if (len > PAGE_SIZE - 2 ||
+			    (len == PAGE_SIZE - 2 && i + 1 < policy->count)) {
+				rcu_read_unlock();
+				return -EOVERFLOW;
+			}
 		}
 	}
 	rcu_read_unlock();
@@ -611,6 +616,20 @@ static const struct kernel_param_ops eqos_policy_ops = {
 	.get = eqos_get_policy,
 };
 late_param_cb(ipv4_devices, &eqos_policy_ops, NULL, 0600);
+
+/* The proxy reads one committed list per new stream. While disabled, keep
+ * existing streams intact and let the datapath suppress their priority. */
+static int eqos_get_proxy_devices(char *buf, const struct kernel_param *kp)
+{
+	if (!mtk_eqos_proxy_vip_enabled())
+		return 0; /* EOF, never wait for a sysfs notification */
+	return eqos_get_policy(buf, kp);
+}
+
+static const struct kernel_param_ops eqos_proxy_ops = {
+	.get = eqos_get_proxy_devices,
+};
+late_param_cb(proxy_devices, &eqos_proxy_ops, NULL, 0400);
 
 static int eqos_set_vip_macs(const char *value, const struct kernel_param *kp)
 {

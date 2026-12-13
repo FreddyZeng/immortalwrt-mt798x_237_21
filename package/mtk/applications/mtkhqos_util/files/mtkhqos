@@ -48,11 +48,17 @@ echo 0 > /proc/sys/net/bridge/bridge-nf-pass-vlan-input-dev
 	fi
 	for key in rmem_max wmem_max; do
 		path="/proc/sys/net/core/$key"
-		if ! read -r cap < "$path"; then
+		if ! cap=$(cat "$path" 2>/dev/null); then
 			logger -p daemon.warning -t mtkhqos_util "phase=socket_buffers key=$key result=read_failed"
 			continue
 		fi
-		if [ "$cap" -lt 1035876 ] 2>/dev/null; then
+		case "$cap" in
+			''|*[!0-9]*|???????????*)
+				logger -p daemon.warning -t mtkhqos_util "phase=socket_buffers key=$key result=invalid_limit"
+				continue
+				;;
+		esac
+		if [ "$cap" -lt 1035876 ]; then
 			if echo 1035876 > "$path"; then
 				logger -p daemon.debug -t mtkhqos_util "phase=socket_buffers key=$key result=raised"
 			else

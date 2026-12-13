@@ -44,16 +44,17 @@ mosdns_recover() (
 	mkdir -p /var/lock
 	exec 1000>/var/lock/procd_mosdns.lock
 	flock -xn 1000 || return 0
-	case "$(uci -q get mosdns.config.enabled)" in
-		1) ;;
-		0)
-			[ -e /var/run/mosdns.redirect.pending ] || return 0
-			logger -t mosdns-init "recovery: retrying pending disable"
-			/etc/init.d/mosdns stop
-			return $?
-			;;
-		*) return 0 ;;
-	esac
+	local mosdns_enabled
+	mosdns_enabled="$(uci -q get mosdns.config.enabled)"
+	# A completed explicit stop has an empty marker. An interrupted stop
+	# still owns the listener until both dnsmasq and procd acknowledge it.
+	if [ -e /var/run/mosdns.stopped ] || [ "$mosdns_enabled" = 0 ]; then
+		[ -s /var/run/mosdns.stopped ] || [ -e /var/run/mosdns.redirect.pending ] || return 0
+		logger -t mosdns-init "recovery: retrying pending stop"
+		/etc/init.d/mosdns stop
+		return $?
+	fi
+	[ "$mosdns_enabled" = 1 ] || return 0
 	mosdns_dns_ready && return 0
 	logger -t mosdns-init "recovery: listener or redirect is not ready on :$(mosdns_dns_port)"
 	/etc/init.d/mosdns restart

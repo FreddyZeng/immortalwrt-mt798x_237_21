@@ -1,0 +1,47 @@
+--- a/warp_main.c
++++ b/warp_main.c
+@@ -205,20 +205,28 @@
+ static struct warp_entry *
+ warp_entry_get_by_pdev(void *pdev)
+ {
+-	u8 i;
++	u8 i, bound = 0, missing_probe = 0;
+ 	struct warp_ctrl *warp_ctrl = warp_ctrl_get();
+ 	struct warp_entry *entry;
+ 
+ 	for (i = 0; i < warp_ctrl->warp_num; i++) {
+ 		entry = &warp_ctrl->entry[i];
+ 
+-		if (entry->pdev == NULL && entry->pdriver.probe != NULL) {
++		if (entry->pdev != NULL) {
++			bound++;
++			continue;
++		}
++		if (entry->pdriver.probe != NULL) {
+ 			entry->pdev = pdev;
+ 			warp_dbg(WARP_DBG_OFF, "%s(): return entry[%d] \n", __func__, i);
+ 			return &warp_ctrl->entry[i];
+ 		}
+-	}
+-
++		missing_probe++;
++	}
++
++	warp_dbg(WARP_DBG_ERR,
++		 "%s(): phase=probe result=no_eligible_entry slots=%u bound=%u missing_probe=%u\n",
++		 __func__, (unsigned int)i, (unsigned int)bound, (unsigned int)missing_probe);
+ 	return NULL;
+ }
+ 
+@@ -352,10 +360,8 @@
+ 
+ 	warp = warp_entry_get_by_pdev(pdev);
+ 
+-	if (warp == NULL) {
+-		warp_dbg(WARP_DBG_ERR, "%s(): probe fail since warp is full!\n", __func__);
++	if (warp == NULL)
+ 		return -1;
+-	}
+ 
+ 	memset(&warp->wdma.res_ctrl, 0, sizeof(warp->wdma.res_ctrl));
+ 	/* register warp msg */

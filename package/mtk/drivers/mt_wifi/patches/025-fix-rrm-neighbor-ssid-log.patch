@@ -1,0 +1,34 @@
+--- a/mt_wifi/embedded/common/rrm.c
++++ b/mt_wifi/embedded/common/rrm.c
+@@ -777,12 +777,10 @@
+ 	UINT8 DialogToken;
+ 	PCHAR pSsid = NULL;
+ 	UINT8 SsidLen = 0;
+-	CHAR ssidbuf[MAX_LEN_OF_SSID + 1];
+ 	UINT8 NRReqToken = 0, APIndex = 0;
+ 	PMEASURE_REQ_ENTRY pMeasure_Entry = NULL;
+ 	PNET_DEV NetDev = NULL;
+ 	UINT32 FrameLen = 0;
+-	int ret;
+ 
+ 	MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "%s::\n", __func__);
+ 
+@@ -833,14 +831,12 @@
+ 	} else {
+ 		if (RRM_PeerNeighborReqSanity(pAd, Elem->Msg, Elem->MsgLen, &DialogToken, &pSsid, &SsidLen)) {
+ 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "DialogToken=%x\n", DialogToken);
+-			ret = snprintf(ssidbuf, sizeof(ssidbuf), "%s", pSsid);
+-			if (os_snprintf_error(sizeof(ssidbuf), ret)) {
+-				MTWF_DBG(pAd, DBG_CAT_ALL, DBG_SUBCAT_ALL, DBG_LVL_ERROR,
+-					"snprintf error!\n");
++			/* The SSID is length-delimited and need not be a C string. */
++			if (SsidLen > MAX_LEN_OF_SSID) {
++				MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_ERROR,
++					"Invalid neighbor request SSID length=%u\n", SsidLen);
+ 				return;
+ 			}
+-			ssidbuf[SsidLen] = '\0';
+-			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "pSsid=%s\n", ssidbuf);
+ 			MTWF_DBG(pAd, DBG_CAT_PROTO, CATPROTO_RRM, DBG_LVL_INFO, "SsidLen=%d\n", SsidLen);
+ 			RRM_EnqueueNeighborRep(pAd, pEntry, DialogToken, pSsid, SsidLen);
+ 		}

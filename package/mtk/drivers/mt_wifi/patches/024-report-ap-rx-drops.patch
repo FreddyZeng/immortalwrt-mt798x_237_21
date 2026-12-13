@@ -1,0 +1,97 @@
+--- a/mt_wifi/embedded/include/rtmp_cmd.h
++++ b/mt_wifi/embedded/include/rtmp_cmd.h
+@@ -837,6 +837,7 @@
+ 	OUT unsigned long rx_crc_errors;	/* recved pkt with crc error    */
+ 	OUT unsigned long rx_frame_errors;	/* recv'd frame alignment error */
+ 	OUT unsigned long rx_fifo_errors;	/* recv'r fifo overrun                  */
++	OUT unsigned long rx_dropped;	/* AP BSS drops */
+ } RT_CMD_STATS;
+ 
+ typedef struct __RT_CMD_IW_STATS {
+--- a/mt_wifi/embedded/common/cmm_cfg.c
++++ b/mt_wifi/embedded/common/cmm_cfg.c
+@@ -1622,6 +1622,7 @@
+ 				pStats->rx_bytes = pAd->ApCfg.MBSSID[index].ReceivedByteCount;
+ 				pStats->tx_bytes = pAd->ApCfg.MBSSID[index].TransmittedByteCount;
+ 				pStats->rx_errors = pAd->ApCfg.MBSSID[index].RxErrorCount;
++				pStats->rx_dropped = pAd->ApCfg.MBSSID[index].RxDropCount;
+ 				pStats->tx_errors = pAd->ApCfg.MBSSID[index].TxErrorCount;
+ 				pStats->multicast = pAd->ApCfg.MBSSID[index].mcPktsRx; /* multicast packets received */
+ 				pStats->collisions = 0;  /* Collision packets*/
+--- a/mt_wifi/os/linux/rt_main_dev.c
++++ b/mt_wifi/os/linux/rt_main_dev.c
+@@ -870,14 +870,15 @@
+ 		/* assign net device for RTMP_DRIVER_INF_STATS_GET() */
+ 		pDrvStats->pNetDev = net_dev;
+ 		RTMP_DRIVER_INF_STATS_GET(pAd, pDrvStats);
+-		pStats = (struct net_device_stats *)(pDrvStats->pStats);
++		/* The adapter is shared by multiple netdevs. Keep each result on its owner. */
++		pStats = &net_dev->stats;
+ 		pStats->rx_packets = pDrvStats->rx_packets;
+ 		pStats->tx_packets = pDrvStats->tx_packets;
+ 		pStats->rx_bytes = pDrvStats->rx_bytes;
+ 		pStats->tx_bytes = pDrvStats->tx_bytes;
+ 		pStats->rx_errors = pDrvStats->rx_errors;
+ 		pStats->tx_errors = pDrvStats->tx_errors;
+-		pStats->rx_dropped = 0;
++		pStats->rx_dropped = pDrvStats->rx_dropped;
+ 		pStats->tx_dropped = 0;
+ 		pStats->multicast = pDrvStats->multicast;
+ 		pStats->collisions = pDrvStats->collisions;
+--- a/mt_wifi/embedded/ap/ap_cfg.c
++++ b/mt_wifi/embedded/ap/ap_cfg.c
+@@ -508,6 +508,7 @@
+ 
+ INT Show_StaCount_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
++static INT show_ap_rx_stat(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ static INT show_apcfg_info(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+ 
+ INT Show_RAInfo_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg);
+@@ -3026,6 +3027,7 @@
+ 	{"channelset",				Show_ChannelSet_Proc},
+ #endif /* DOT11_N_SUPPORT */
+ 	{"stat",				Show_Sat_Proc},
++	{"rxstat",			show_ap_rx_stat},
+ #ifdef RTMP_MAC_PCI
+ #ifdef DBG_DIAGNOSE
+ 	{"diag",				Show_Diag_Proc},
+@@ -17069,6 +17071,38 @@
+ }
+ #endif/*ANDLINK_FEATURE_SUPPORT*/
+ 
++/* WARP per-AC counts are included in the BSS totals, not additional drops. */
++static INT show_ap_rx_stat(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
++{
++	INT idx;
++
++	for (idx = 0; idx < pAd->ApCfg.BssidNum; idx++) {
++		BSS_STRUCT *bss = &pAd->ApCfg.MBSSID[idx];
++#if defined(TR181_SUPPORT) && defined(STAT_ENHANCE_SUPPORT)
++		ULONG warp_errors = 0, warp_drops = 0;
++		INT ac;
++#endif
++
++		if (!bss->wdev.if_dev)
++			continue;
++#if defined(TR181_SUPPORT) && defined(STAT_ENHANCE_SUPPORT)
++		for (ac = 0; ac < WMM_NUM_OF_AC; ac++) {
++			warp_errors += bss->RxErrorCountPerAC[ac];
++			warp_drops += bss->RxDropCountPerAC[ac];
++		}
++		MTWF_PRINT("if=%s bss=%d packets=%lu errors=%lu drops=%lu warp_errors=%lu warp_drops=%lu\n",
++			RTMP_OS_NETDEV_GET_DEVNAME(bss->wdev.if_dev), idx,
++			(ULONG)bss->RxCount, (ULONG)bss->RxErrorCount, (ULONG)bss->RxDropCount,
++			warp_errors, warp_drops);
++#else
++		MTWF_PRINT("if=%s bss=%d packets=%lu errors=%lu drops=%lu warp=unavailable\n",
++			RTMP_OS_NETDEV_GET_DEVNAME(bss->wdev.if_dev), idx,
++			(ULONG)bss->RxCount, (ULONG)bss->RxErrorCount, (ULONG)bss->RxDropCount);
++#endif
++	}
++	return TRUE;
++}
++
+ INT Show_Sat_Proc(RTMP_ADAPTER *pAd, RTMP_STRING *arg)
+ {
+ 	/* Sanity check for calculation of sucessful count */

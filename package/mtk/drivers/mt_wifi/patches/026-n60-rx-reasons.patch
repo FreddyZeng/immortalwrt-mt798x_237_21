@@ -1,0 +1,80 @@
+--- a/mt_wifi/embedded/common/cmm_data.c
++++ b/mt_wifi/embedded/common/cmm_data.c
+@@ -5482,6 +5482,18 @@
+ 
+ 				pMbss->RxDropCount++;
+ 				pMbss->RxErrorCount++;
++				{
++					static unsigned long n60_last[17];
++					unsigned int bss_id = (unsigned int)pRxBlk->bss_idx;
++					unsigned int slot = bss_id < 16 ? bss_id : 16;
++					unsigned long now = jiffies, old = READ_ONCE(n60_last[slot]);
++
++					if ((!old || time_after_eq(now, old + 60 * HZ)) &&
++					    cmpxchg(&n60_last[slot], old, now) == old)
++						pr_info("n60-rx source=cipher bss=%u errors=%lu code=%u\n",
++							(unsigned int)bss_id, (unsigned long)pMbss->RxErrorCount,
++							(unsigned int)(pRxInfo->CipherErr));
++				}
+ 			}
+ #ifdef TXRX_STAT_SUPPORT
+ 			if (FC->FrDs == 0 && pRxInfo->U2M && (VALID_UCAST_ENTRY_WCID(pAd, pRxBlk->wcid))) {
+@@ -6882,6 +6894,18 @@
+ 		pRxBlk->bss_idx < pAd->ApCfg.BssidNum) {
+ 		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxDropCount++;
+ 		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxErrorCount++;
++		{
++			static unsigned long n60_last[17];
++			unsigned int bss_id = (unsigned int)pRxBlk->bss_idx;
++			unsigned int slot = bss_id < 16 ? bss_id : 16;
++			unsigned long now = jiffies, old = READ_ONCE(n60_last[slot]);
++
++			if ((!old || time_after_eq(now, old + 60 * HZ)) &&
++			    cmpxchg(&n60_last[slot], old, now) == old)
++				pr_info("n60-rx source=8023 bss=%u errors=%lu entry_missing=%u\n",
++					(unsigned int)bss_id, (unsigned long)pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxErrorCount,
++					(unsigned int)(!pEntry));
++		}
+ 	}
+ #ifdef TXRX_STAT_SUPPORT
+ 	if (pEntry && IS_ENTRY_CLIENT(pEntry) && (pEntry->Sst == SST_ASSOC)) {
+@@ -6933,6 +6957,18 @@
+ 		!(pFmeCtrl->SubType & 0x04)) {
+ 		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxDropCount++;
+ 		pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxErrorCount++;
++		{
++			static unsigned long n60_last[17];
++			unsigned int bss_id = (unsigned int)pRxBlk->bss_idx;
++			unsigned int slot = bss_id < 16 ? bss_id : 16;
++			unsigned long now = jiffies, old = READ_ONCE(n60_last[slot]);
++
++			if ((!old || time_after_eq(now, old + 60 * HZ)) &&
++			    cmpxchg(&n60_last[slot], old, now) == old)
++				pr_info("n60-rx source=80211 bss=%u errors=%lu entry_missing=%u\n",
++					(unsigned int)bss_id, (unsigned long)pAd->ApCfg.MBSSID[pRxBlk->bss_idx].RxErrorCount,
++					(unsigned int)(!pEntry));
++		}
+ 	}
+ #ifdef TXRX_STAT_SUPPORT
+ 	if (pEntry && IS_ENTRY_CLIENT(pEntry) && (pEntry->Sst == SST_ASSOC) && !(pFmeCtrl->SubType & 0x04)) {
+--- a/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
++++ b/mt_wifi/embedded/plug_in/warp_proxy/warp_proxy.c
+@@ -414,6 +414,18 @@
+ 		pEntry->pMbss->ReceivedByteCount += r_cnt->rx_byte_cnt;
+ 		pEntry->pMbss->RxDropCount += r_cnt->rx_drop_cnt;
+ 		pEntry->pMbss->RxErrorCount += r_cnt->rx_err_cnt;
++		if (r_cnt->rx_err_cnt) {
++			static unsigned long n60_last[17];
++			unsigned int bss_id = (unsigned int)pEntry->func_tb_idx;
++			unsigned int slot = bss_id < 16 ? bss_id : 16;
++			unsigned long now = jiffies, old = READ_ONCE(n60_last[slot]);
++
++			if ((!old || time_after_eq(now, old + 60 * HZ)) &&
++			    cmpxchg(&n60_last[slot], old, now) == old)
++				pr_info("n60-rx source=warp bss=%u errors=%lu raw=%u\n",
++					(unsigned int)bss_id, (unsigned long)pEntry->pMbss->RxErrorCount,
++					(unsigned int)(r_cnt->rx_err_cnt));
++		}
+ 		pEntry->pMbss->RxCountPerAC[tid_to_ac_mapping[r_cnt->tid]] += r_cnt->rx_pkt_cnt;
+ 		pEntry->pMbss->ReceivedByteCountPerAC[tid_to_ac_mapping[r_cnt->tid]] += r_cnt->rx_byte_cnt;
+ 		pEntry->pMbss->RxErrorCountPerAC[tid_to_ac_mapping[r_cnt->tid]] += r_cnt->rx_err_cnt;
